@@ -1,0 +1,483 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  BROWSER_MODULES,
+  BUILTIN_EXTENSIONS,
+  DEFAULT_BROWSER_CONFIG,
+  EXTENSION_CATEGORIES,
+  PRESET_DEFINITIONS,
+  createEnabledMap,
+} from '../data/modules';
+import {
+  applyPreset,
+  calculateMetrics,
+  detectActivePreset,
+  resolveNavigationInput,
+  runBenchmarkSimulation,
+  validateConfig,
+} from './browserEngine';
+import { generateAndroidProjectFiles } from './apkGenerator';
+import { buildZipBytes, crc32 } from './zipBuilder';
+
+test('catalog defines exactly 60 unique browser modules (15 per category) and 16 categorized store extensions', () => {
+  assert.equal(BROWSER_MODULES.length, 60, 'Expected exactly 60 browser modules');
+
+  const ids = new Set(BROWSER_MODULES.map((m) => m.id));
+  const flags = new Set(BROWSER_MODULES.map((m) => m.buildFlag));
+  assert.equal(ids.size, 60, 'All 60 module IDs must be unique');
+  assert.equal(flags.size, 60, 'All 60 module BuildConfig flags must be unique');
+
+  const counts = { performance: 0, interface: 0, customization: 0, tools: 0 };
+  for (const mod of BROWSER_MODULES) {
+    counts[mod.category]++;
+    assert.ok(mod.version && mod.latestVersion, `Module ${mod.id} must define version & latestVersion`);
+  }
+  assert.deepEqual(counts, { performance: 15, interface: 15, customization: 15, tools: 15 });
+
+  assert.equal(BUILTIN_EXTENSIONS.length, 16, 'Expected 16 Extension Store items');
+  assert.ok(EXTENSION_CATEGORIES.length >= 5, 'Expected categorized Extension Store');
+  const validCategories = new Set(EXTENSION_CATEGORIES.map((c) => c.id));
+  for (const ext of BUILTIN_EXTENSIONS) {
+    assert.ok(validCategories.has(ext.category), `Extension ${ext.id} has invalid category ${ext.category}`);
+    assert.ok(ext.author.length > 0, `Extension ${ext.id} must have an author`);
+    const numRating = parseFloat(ext.rating);
+    assert.ok(numRating >= 4.0 && numRating <= 5.0, `Extension ${ext.id} must have a valid rating`);
+    assert.ok(ext.script.length > 10, `Extension ${ext.id} must include runtime script`);
+  }
+});
+
+test('disabling customization modules reduces cold start, RAM, and APK size', () => {
+  const fullEnabled = createEnabledMap(PRESET_DEFINITIONS['max-custom'].enabledIds);
+  const bareEnabled = createEnabledMap(PRESET_DEFINITIONS['bare-metal'].enabledIds);
+
+  const fullMetrics = calculateMetrics(fullEnabled);
+  const bareMetrics = calculateMetrics(bareEnabled);
+
+  assert.ok(bareMetrics.coldStartMs < fullMetrics.coldStartMs, 'bare-metal should boot faster');
+  assert.ok(bareMetrics.baseRamMb < fullMetrics.baseRamMb, 'bare-metal should use less RAM');
+  assert.ok(bareMetrics.apkSizeMb < fullMetrics.apkSizeMb, 'bare-metal should produce smaller APK');
+  assert.equal(bareMetrics.speedRating, 'Ultra-Fast');
+  assert.equal(fullMetrics.speedRating, 'Feature-Heavy');
+});
+
+test('enabling Ad & Tracker Shield improves average page load speed', () => {
+  const base = createEnabledMap([]);
+  const withShield = createEnabledMap(['ad-tracker-shield']);
+
+  const baseMetrics = calculateMetrics(base);
+  const shieldMetrics = calculateMetrics(withShield);
+
+  assert.ok(
+    shieldMetrics.avgPageLoadMs < baseMetrics.avgPageLoadMs,
+    'Ad & Tracker Shield must lower average page load latency'
+  );
+});
+
+test('applyPreset and detectActivePreset stay synchronized', () => {
+  const updated = applyPreset(DEFAULT_BROWSER_CONFIG, 'minimal-focus');
+  assert.equal(detectActivePreset(updated.enabledModules), 'minimal-focus');
+
+  // Toggle one module manually -> no longer matches exact preset
+  const customModules = { ...updated.enabledModules, 'floating-fab': true };
+  assert.equal(detectActivePreset(customModules), null);
+});
+
+test('resolveNavigationInput accurately routes start page, demo pages, domains, and searches', () => {
+  const start = resolveNavigationInput('', 'duckduckgo');
+  assert.equal(start.kind, 'start');
+  assert.equal(start.url, 'modula://start');
+
+  const demo = resolveNavigationInput('techpulse.demo', 'duckduckgo');
+  assert.equal(demo.kind, 'demo');
+  assert.equal(demo.url, 'https://techpulse.demo/modular-chromium');
+
+  const external = resolveNavigationInput('wikipedia.org/wiki/Chromium', 'google');
+  assert.equal(external.kind, 'external');
+  assert.equal(external.url, 'https://wikipedia.org/wiki/Chromium');
+
+  const query = resolveNavigationInput('fastest android browser', 'brave');
+  assert.equal(query.kind, 'search');
+  assert.equal(query.query, 'fastest android browser');
+  assert.ok(query.title.includes('Brave Search'));
+});
+
+test('validateConfig catches invalid package IDs and empty app names', () => {
+  const ok = validateConfig(DEFAULT_BROWSER_CONFIG);
+  assert.equal(ok.valid, true);
+
+  const bad = validateConfig({
+    ...DEFAULT_BROWSER_CONFIG,
+    appName: '   ',
+    packageId: 'Not Valid Package',
+  });
+  assert.equal(bad.valid, false);
+  assert.ok(bad.errors.appName);
+  assert.ok(bad.errors.packageId);
+});
+
+test('runBenchmarkSimulation produces consistent stage totals and speedup percentage', () => {
+  const bare = createEnabledMap(PRESET_DEFINITIONS['bare-metal'].enabledIds);
+  const report = runBenchmarkSimulation(bare);
+
+  const stageSum = report.stages.reduce((acc, s) => acc + s.customMs, 0);
+  assert.equal(stageSum, report.totalCustomMs);
+  assert.ok(report.totalCustomMs < report.totalStockChromeMs);
+  assert.ok(report.speedupVsStockPct > 30);
+});
+
+test('generateAndroidProjectFiles embeds exact BuildConfig module flags and builds a valid ZIP archive', () => {
+  const config = applyPreset(
+    {
+      ...DEFAULT_BROWSER_CONFIG,
+      appName: 'TurboLite',
+      packageId: 'io.turbolite.browser',
+    },
+    'bare-metal'
+  );
+
+  const files = generateAndroidProjectFiles(config);
+  const gradleFile = files.find((f) => f.path === 'app/build.gradle.kts');
+  const registryFile = files.find((f) => f.path.endsWith('ModuleRegistry.kt'));
+  const workflowFile = files.find((f) => f.path === '.github/workflows/build-apk.yml');
+  const stringsFile = files.find((f) => f.path === 'app/src/main/res/values/strings.xml');
+
+  assert.ok(gradleFile, 'app/build.gradle.kts must exist');
+  assert.ok(registryFile, 'ModuleRegistry.kt must exist');
+  assert.ok(workflowFile, 'GitHub Actions cloud APK workflow must exist');
+  assert.ok(stringsFile, 'Android strings.xml resource must exist');
+  assert.ok(workflowFile.content.includes('gradle assembleRelease'));
+  assert.ok(stringsFile.content.includes('TurboLite'));
+  assert.ok(gradleFile.content.includes('applicationId = "io.turbolite.browser"'));
+  assert.ok(gradleFile.content.includes('buildConfigField("boolean", "MODULE_AD_SHIELD", "true")'));
+  assert.ok(gradleFile.content.includes('buildConfigField("boolean", "MODULE_THEME_ENGINE", "false")'));
+  assert.ok(registryFile.content.includes('package io.turbolite.browser.modules'));
+
+  const zipBytes = buildZipBytes(files);
+  // PK\x03\x04 local file header signature
+  assert.equal(zipBytes[0], 0x50);
+  assert.equal(zipBytes[1], 0x4b);
+  assert.equal(zipBytes[2], 0x03);
+  assert.equal(zipBytes[3], 0x04);
+  // PK\x05\x06 EOCD signature at -22 bytes
+  const eocdOffset = zipBytes.length - 22;
+  assert.equal(zipBytes[eocdOffset], 0x50);
+  assert.equal(zipBytes[eocdOffset + 1], 0x4b);
+  assert.equal(zipBytes[eocdOffset + 2], 0x05);
+  assert.equal(zipBytes[eocdOffset + 3], 0x06);
+
+  // Known IEEE CRC32 check for "123456789" -> 0xCBF43926
+  const check = crc32(new TextEncoder().encode('123456789'));
+  assert.equal(check, 0xcbf43926);
+});
+
+test('sanitizeBuildConfig rejects unsafe package IDs, invalid app names, and javascript: shortcuts', async () => {
+  const { sanitizeBuildConfig, writeConfinedProjectFiles } = await import('./apkBuilderServer.ts');
+
+  const badPkg = sanitizeBuildConfig({
+    ...DEFAULT_BROWSER_CONFIG,
+    packageId: 'com.modula; rm -rf /',
+  });
+  assert.equal(badPkg.ok, false);
+
+  const badName = sanitizeBuildConfig({
+    ...DEFAULT_BROWSER_CONFIG,
+    appName: 'Modula$(whoami)',
+  });
+  assert.equal(badName.ok, false);
+
+  const sanitized = sanitizeBuildConfig({
+    ...DEFAULT_BROWSER_CONFIG,
+    appName: 'Modula',
+    shortcuts: [
+      { id: '1', title: 'XSS', url: 'javascript:alert(1)', accent: '#000000', letter: 'X' },
+      { id: '2', title: 'Docs', url: 'https://example.com', accent: '#2563EB', letter: 'D' },
+    ],
+  });
+  assert.equal(sanitized.ok, true);
+  if (sanitized.ok) {
+    assert.equal(sanitized.config.shortcuts.length, 1);
+    assert.equal(sanitized.config.shortcuts[0].url, 'https://example.com/');
+  }
+
+  await assert.rejects(
+    () => writeConfinedProjectFiles('/tmp/modula-test-base', [{ path: '../../etc/evil', content: 'x' }]),
+    /Refusing to write outside build directory/
+  );
+});
+
+test('Cloud Builder Kit generates valid workflow, secure Worker, and runnable generate-project.mjs', async () => {
+  const { generateCloudBuilderKitFiles, isValidCloudBuilderUrl } = await import('./cloudBuilderKit.ts');
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { spawnSync } = await import('node:child_process');
+
+  assert.equal(isValidCloudBuilderUrl('https://modula-apk.example.workers.dev'), true);
+  assert.equal(isValidCloudBuilderUrl('javascript:alert(1)'), false);
+  assert.equal(isValidCloudBuilderUrl('http://insecure.example.com'), false);
+
+  const kitFiles = generateCloudBuilderKitFiles();
+  const workflow = kitFiles.find((f) => f.path === '.github/workflows/build-custom-apk.yml');
+  const generator = kitFiles.find((f) => f.path === 'scripts/generate-project.mjs');
+  const worker = kitFiles.find((f) => f.path === 'cloudflare-worker/worker.js');
+  const guide = kitFiles.find((f) => f.path === 'SETUP-GUIDE.md');
+
+  assert.ok(workflow && generator && worker && guide);
+  assert.ok(workflow.content.includes('CONFIG_B64: ${{ inputs.config_b64 }}'));
+  assert.ok(!worker.content.includes('ghp_'));
+
+  // Actually run scripts/generate-project.mjs in a temp folder and verify generated Android files
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'modula-kit-test-'));
+  try {
+    const scriptPath = path.join(tmpDir, 'generate-project.mjs');
+    const workerPath = path.join(tmpDir, 'worker.js');
+    await fs.writeFile(scriptPath, generator.content, 'utf8');
+    await fs.writeFile(workerPath, worker.content, 'utf8');
+
+    // Verify both JS files parse cleanly under Node
+    const checkScript = spawnSync(process.execPath, ['--check', scriptPath], { encoding: 'utf8' });
+    assert.equal(checkScript.status, 0, `generate-project.mjs syntax error: ${checkScript.stderr}`);
+    const checkWorker = spawnSync(process.execPath, ['--check', workerPath], { encoding: 'utf8' });
+    assert.equal(checkWorker.status, 0, `worker.js syntax error: ${checkWorker.stderr}`);
+
+    const cfgB64 = Buffer.from(JSON.stringify(DEFAULT_BROWSER_CONFIG), 'utf8').toString('base64');
+    const res = spawnSync(process.execPath, [scriptPath], {
+      cwd: tmpDir,
+      env: { ...process.env, CONFIG_B64: cfgB64 },
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, `generate-project.mjs failed: ${res.stderr}`);
+
+    const manifest = await fs.readFile(
+      path.join(tmpDir, 'android-build', 'app', 'src', 'main', 'AndroidManifest.xml'),
+      'utf8'
+    );
+    const gradleKts = await fs.readFile(
+      path.join(tmpDir, 'android-build', 'app', 'build.gradle.kts'),
+      'utf8'
+    );
+    const mainKt = await fs.readFile(
+      path.join(tmpDir, 'android-build', 'app', 'src', 'main', 'java', 'com', 'modula', 'browser', 'MainActivity.kt'),
+      'utf8'
+    );
+
+    assert.ok(manifest.includes('EnableSafeBrowsing'));
+    assert.ok(manifest.includes('android:icon="@mipmap/ic_launcher"'));
+    assert.ok(manifest.includes('android:roundIcon="@mipmap/ic_launcher_round"'));
+
+    const iconPng = await fs.readFile(
+      path.join(tmpDir, 'android-build', 'app', 'src', 'main', 'res', 'drawable-nodpi', 'ic_launcher_artwork.png')
+    );
+    const rawLogoPng = await fs.readFile(
+      path.join(tmpDir, 'android-build', 'app', 'src', 'main', 'res', 'raw', 'modula_logo.png')
+    );
+    const adaptiveXml = await fs.readFile(
+      path.join(tmpDir, 'android-build', 'app', 'src', 'main', 'res', 'mipmap-anydpi-v26', 'ic_launcher.xml'),
+      'utf8'
+    );
+    // Valid PNG magic header: 89 50 4E 47
+    for (const png of [iconPng, rawLogoPng]) {
+      assert.equal(png[0], 0x89);
+      assert.equal(png[1], 0x50);
+      assert.equal(png[2], 0x4e);
+      assert.equal(png[3], 0x47);
+    }
+    assert.ok(adaptiveXml.includes('<adaptive-icon'));
+
+    // Verify worker.js validates all 60 module IDs and serves online registry endpoints
+    for (const mod of BROWSER_MODULES) {
+      assert.ok(
+        worker.content.includes(`"${mod.id}"`) || worker.content.includes(`'${mod.id}'`),
+        `worker.js missing module ID ${mod.id}`
+      );
+    }
+    assert.ok(worker.content.includes('/registry/manifest'), 'worker.js must serve /registry/manifest');
+    assert.ok(worker.content.includes('/registry/browser-update'), 'worker.js must serve /registry/browser-update');
+    assert.ok(worker.content.includes('\\/registry\\/modules\\/'), 'worker.js must serve /registry/modules/:id');
+    assert.ok(worker.content.includes('\\/registry\\/extensions\\/'), 'worker.js must serve /registry/extensions/:id');
+    assert.ok(worker.content.includes('registryBaseUrl: url.origin'), 'worker.js must inject registryBaseUrl');
+
+    // Verify lean zero-bloat Android raw seeds: ONLY enabled modules bundled; 0 extensions bundled!
+    const rawModulesJson = await fs.readFile(
+      path.join(tmpDir, 'android-build', 'app', 'src', 'main', 'res', 'raw', 'modula_installed_modules.json'),
+      'utf8'
+    );
+    const rawExtensionsJson = await fs.readFile(
+      path.join(tmpDir, 'android-build', 'app', 'src', 'main', 'res', 'raw', 'modula_installed_extensions.json'),
+      'utf8'
+    );
+    const parsedModules = JSON.parse(rawModulesJson);
+    const parsedExtensions = JSON.parse(rawExtensionsJson);
+    const expectedEnabledCount = Object.values(DEFAULT_BROWSER_CONFIG.enabledModules).filter(Boolean).length;
+    assert.equal(
+      parsedModules.length,
+      expectedEnabledCount,
+      `modula_installed_modules.json must ONLY bundle enabled modules (${expectedEnabledCount}), not all 60`
+    );
+    assert.ok(parsedModules.length < 60, 'Uninstalled modules must NOT be bundled into the APK');
+    assert.deepEqual(parsedExtensions, [], 'modula_installed_extensions.json must start empty (0 extensions bundled)');
+
+    // Verify .demo preview bookmarks from DEFAULT_BROWSER_CONFIG are stripped from the APK
+    const shortcutsMatch = gradleKts.match(/buildConfigField\("String",\s*"SHORTCUTS_B64",\s*"\\"([^"]*)\\""\)/);
+    assert.ok(shortcutsMatch, 'SHORTCUTS_B64 must be present in app/build.gradle.kts');
+    const decodedDefaultShortcuts = JSON.parse(Buffer.from(shortcutsMatch[1], 'base64').toString('utf8'));
+    assert.deepEqual(decodedDefaultShortcuts, [], 'Preview .demo shortcuts must be stripped from exported APKs');
+
+    assert.ok(mainKt.includes('setAcceptThirdPartyCookies(webView, false)'));
+    assert.ok(mainKt.includes('JSONObject.quote(customCssText)'));
+    assert.ok(mainKt.includes('ViewCompat.setOnApplyWindowInsetsListener'));
+    assert.ok(mainKt.includes('buildStartPageHtml()'));
+    assert.ok(mainKt.includes('buildSettingsOverlay()'));
+    assert.ok(mainKt.includes('renderModulesSettings('));
+    assert.ok(mainKt.includes('runActiveModuleScripts(view)'));
+    assert.ok(mainKt.includes('runActiveExtensions(view)'));
+    assert.ok(mainKt.includes('fetchOnlineCatalog('));
+    assert.ok(mainKt.includes('fetchAndInstallModule('));
+    assert.ok(mainKt.includes('fetchAndInstallExtension('));
+    assert.ok(mainKt.includes('fetchAndApplyBrowserUpdate()'));
+    assert.ok(mainKt.includes('isAuroraUi'));
+    assert.ok(mainKt.includes('BuildConfig.REGISTRY_BASE_URL'));
+    assert.ok(mainKt.includes('printCurrentPage()'));
+    assert.ok(mainKt.includes('override fun onKeyDown('));
+    assert.ok(mainKt.includes('loadSavedBookmarks()'));
+    assert.ok(!mainKt.includes('replace("\\"'));
+    assert.equal(mainKt.includes('$'), false, 'MainActivity.kt must not contain raw $ template characters');
+
+    // Every BuildConfig.<FIELD> referenced in MainActivity.kt must be declared in app/build.gradle.kts (or auto-generated by Gradle)
+    const usedFields = new Set([...mainKt.matchAll(/BuildConfig\.([A-Z0-9_]+)/g)].map((m) => m[1]));
+    const declaredFields = new Set([
+      ...[...gradleKts.matchAll(/buildConfigField\([^,]+,\s*"([A-Z0-9_]+)"/g)].map((m) => m[1]),
+      'VERSION_NAME',
+      'VERSION_CODE',
+      'APPLICATION_ID',
+      'DEBUG',
+      'BUILD_TYPE',
+    ]);
+    const missingFields = [...usedFields].filter((f) => !declaredFields.has(f));
+    assert.deepEqual(missingFields, [], `Undeclared BuildConfig fields: ${missingFields.join(', ')}`);
+
+    // Verify all preview-matched & new modules + online registry URL are wired
+    for (const flag of [
+      'MODULE_AD_SHIELD',
+      'MODULE_HTTPS_UPGRADE',
+      'MODULE_COOKIE_ZAP',
+      'MODULE_SCRIPT_LITE',
+      'MODULE_MULTI_TAB_STRIP',
+      'MODULE_SPEED_DIAL',
+      'MODULE_FLOATING_FAB',
+      'MODULE_GESTURE_BAR',
+      'MODULE_QUICK_SHARE',
+      'MODULE_PRIVACY_VAULT',
+      'MODULE_READER_MODE',
+      'MODULE_QUICK_FIND',
+      'MODULE_DESKTOP_UA',
+      'MODULE_DOWNLOAD_SHELF',
+      'MODULE_EXTENSIONS',
+      'MODULE_TRANSLATOR',
+      'REGISTRY_BASE_URL',
+    ]) {
+      assert.ok(usedFields.has(flag), `Expected MainActivity.kt to wire BuildConfig.${flag}`);
+    }
+
+    // Verify Kotlin braces/parens are balanced outside string literals
+    let inStr = false;
+    let esc = false;
+    let braces = 0;
+    let parens = 0;
+    for (const ch of mainKt) {
+      if (esc) {
+        esc = false;
+        continue;
+      }
+      if (ch === '\\' && inStr) {
+        esc = true;
+        continue;
+      }
+      if (ch === '"') {
+        inStr = !inStr;
+        continue;
+      }
+      if (inStr) continue;
+      if (ch === '{') braces++;
+      if (ch === '}') braces--;
+      if (ch === '(') parens++;
+      if (ch === ')') parens--;
+    }
+    assert.equal(inStr, false, 'Unterminated string literal in MainActivity.kt');
+    assert.equal(braces, 0, `Unbalanced braces in MainActivity.kt: ${braces}`);
+    assert.equal(parens, 0, `Unbalanced parens in MainActivity.kt: ${parens}`);
+
+    // Verify genuine user bookmarks are preserved while .demo bookmarks are filtered out
+    const mixedCfgB64 = Buffer.from(
+      JSON.stringify({
+        ...DEFAULT_BROWSER_CONFIG,
+        shortcuts: [
+          { id: 'd1', title: 'Demo Site', url: 'https://techpulse.demo/test', accent: '#000000', letter: 'D' },
+          { id: 'r1', title: 'Wikipedia', url: 'https://wikipedia.org', accent: '#2563EB', letter: 'W' },
+        ],
+      }),
+      'utf8'
+    ).toString('base64');
+    const resMixed = spawnSync(process.execPath, [scriptPath], {
+      cwd: tmpDir,
+      env: { ...process.env, CONFIG_B64: mixedCfgB64 },
+      encoding: 'utf8',
+    });
+    assert.equal(resMixed.status, 0, `generate-project.mjs failed on mixed shortcuts: ${resMixed.stderr}`);
+    const mixedGradle = await fs.readFile(path.join(tmpDir, 'android-build', 'app', 'build.gradle.kts'), 'utf8');
+    const mixedMatch = mixedGradle.match(/buildConfigField\("String",\s*"SHORTCUTS_B64",\s*"\\"([^"]*)\\""\)/);
+    assert.ok(mixedMatch);
+    const decodedMixed = JSON.parse(Buffer.from(mixedMatch[1], 'base64').toString('utf8'));
+    assert.equal(decodedMixed.length, 1);
+    assert.equal(decodedMixed[0].title, 'Wikipedia');
+    assert.equal(decodedMixed[0].url, 'https://wikipedia.org/');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('onlineRegistry strips scripts from manifest, serves full packages on demand, and computes storage savings', async () => {
+  const {
+    BROWSER_RELEASE_UPDATE,
+    buildRegistryManifest,
+    calculateStorageSummary,
+    getRegistryExtensionPackage,
+    getRegistryModulePackage,
+  } = await import('./onlineRegistry.ts');
+
+  assert.equal(BROWSER_RELEASE_UPDATE.baseVersion, '2.0.0');
+  assert.equal(BROWSER_RELEASE_UPDATE.latestVersion, '2.1.0');
+  assert.equal(BROWSER_RELEASE_UPDATE.releaseName, 'Aurora UI Overhaul');
+
+  const manifest = buildRegistryManifest();
+  assert.equal(manifest.modules.length, 60);
+  assert.equal(manifest.extensions.length, 16);
+  for (const m of manifest.modules) {
+    assert.equal('script' in m, false, `Manifest module ${m.id} must not inline script payload`);
+    assert.ok(m.sizeKb > 0);
+  }
+  for (const e of manifest.extensions) {
+    assert.equal('script' in e, false, `Manifest extension ${e.id} must not inline script payload`);
+    assert.ok(e.sizeKb > 0);
+  }
+
+  const modPkg = getRegistryModulePackage('ad-tracker-shield');
+  assert.ok(modPkg && typeof modPkg.script === 'string');
+  assert.equal(getRegistryModulePackage('does-not-exist'), null);
+
+  const firstExtId = BUILTIN_EXTENSIONS[0].id;
+  const extPkg = getRegistryExtensionPackage(firstExtId);
+  assert.ok(extPkg && extPkg.script.length > 10);
+  assert.equal(getRegistryExtensionPackage('does-not-exist'), null);
+
+  const leanSummary = calculateStorageSummary(DEFAULT_BROWSER_CONFIG.enabledModules, []);
+  const withExtSummary = calculateStorageSummary(DEFAULT_BROWSER_CONFIG.enabledModules, [extPkg]);
+  assert.equal(leanSummary.installedExtensionsKb, 0);
+  assert.ok(leanSummary.savedKb > 50, 'Keeping uninstalled modules & store extensions online must save significant KB');
+  assert.ok(withExtSummary.installedTotalKb > leanSummary.installedTotalKb);
+  assert.ok(withExtSummary.savedKb < leanSummary.savedKb);
+});
+
+
+
+

@@ -1,0 +1,6 @@
+{
+  "name": "Modula Browser Studio",
+  "description": "Design, customize, and benchmark a modular Chromium-based Android browser. Toggle modules to maximize speed and export a ready-to-build Android APK Gradle project.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

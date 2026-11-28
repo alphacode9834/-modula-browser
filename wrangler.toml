@@ -1,0 +1,4 @@
+name = "young-paper-e233modula-apk-builder"
+main = "cloudflare-worker/worker.js"
+compatibility_date = "2025-01-01"
+keep_vars = true

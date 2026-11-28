@@ -1,0 +1,2370 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  BookOpen,
+  CheckCircle2,
+  CloudDownload,
+  Download,
+  ExternalLink,
+  Flame,
+  HardDrive,
+  Home,
+  Languages,
+  Layers,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Monitor,
+  Plus,
+  Puzzle,
+  RefreshCw,
+  RotateCw,
+  Search,
+  Settings,
+  Share2,
+  ShieldCheck,
+  Smartphone,
+  Sparkles,
+  Star,
+  Store,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  BROWSER_MODULES,
+  DEMO_PAGES,
+  EXTENSION_CATEGORIES,
+  SEARCH_ENGINES,
+} from '../data/modules';
+import type {
+  BrowserConfig,
+  BrowserExtension,
+  BrowserMetrics,
+  BrowserTab,
+  BrowserThemeMode,
+  DownloadItem,
+  ExtensionCategory,
+  ModuleCategory,
+  ModuleId,
+  SearchEngineId,
+} from '../types/browser';
+import { resolveNavigationInput } from '../utils/browserEngine';
+import { MODULA_LAUNCHER_ICON_PNG_B64 } from '../utils/modulaIconData';
+import {
+  BROWSER_RELEASE_UPDATE,
+  buildRegistryManifest,
+  calculateModuleSizeKb,
+  calculateStorageSummary,
+  getRegistryExtensionPackage,
+  getRegistryModulePackage,
+  type BrowserReleaseUpdate,
+  type RegistryManifest,
+} from '../utils/onlineRegistry';
+
+interface LiveBrowserPreviewProps {
+  config: BrowserConfig;
+  metrics: BrowserMetrics;
+  isFullscreen: boolean;
+  cloudBuilderUrl?: string;
+  onToggleFullscreen: () => void;
+  onToggleModule?: (id: ModuleId) => void;
+}
+
+function createInitialTab(): BrowserTab {
+  return {
+    id: 'tab-1',
+    title: 'New Tab',
+    url: 'modula://start',
+    history: ['modula://start'],
+    historyIndex: 0,
+    frozen: false,
+  };
+}
+
+function highlightMatches(text: string, query: string): React.ReactNode {
+  const clean = query.trim();
+  if (!clean) return text;
+  const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const parts = text.split(new RegExp(`(${escaped})`, 'gi'));
+  return parts.map((part, idx) =>
+    part.toLowerCase() === clean.toLowerCase() ? (
+      <mark key={idx} className="bg-[#FDE047] text-[#0F172A] rounded-xs px-0.5">
+        {part}
+      </mark>
+    ) : (
+      part
+    )
+  );
+}
+
+const BROWSER_UI_VERSION_KEY = 'modula_preview_ui_version_v1';
+
+export function LiveBrowserPreview({
+  config,
+  metrics,
+  isFullscreen,
+  cloudBuilderUrl,
+  onToggleFullscreen,
+  onToggleModule,
+}: LiveBrowserPreviewProps) {
+  const m = config.enabledModules;
+
+  const [tabs, setTabs] = useState<BrowserTab[]>([createInitialTab()]);
+  const [activeTabId, setActiveTabId] = useState<string>('tab-1');
+  const [addressInput, setAddressInput] = useState<string>('');
+  const [isLoading, setIsLoading] = useState(false);
+  const [readerActive, setReaderActive] = useState(false);
+  const [desktopModeActive, setDesktopModeActive] = useState(false);
+  const [findBarOpen, setFindBarOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [tabTrayOpen, setTabTrayOpen] = useState(false);
+  const [downloadsOpen, setDownloadsOpen] = useState(false);
+  const [downloads, setDownloads] = useState<DownloadItem[]>([]);
+  const [fabMenuOpen, setFabMenuOpen] = useState(false);
+  const [burnMessage, setBurnMessage] = useState<string | null>(null);
+  const [omniboxFocused, setOmniboxFocused] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<'general' | 'modules' | 'store' | 'updates'>('general');
+  const [localThemeOverride, setLocalThemeOverride] = useState<BrowserThemeMode | null>(null);
+  const [localSearchOverride, setLocalSearchOverride] = useState<SearchEngineId | null>(null);
+  const [localFontOverride, setLocalFontOverride] = useState<number | null>(null);
+  const [localBottomOverride, setLocalBottomOverride] = useState<boolean | null>(null);
+  const [browserVersion, setBrowserVersion] = useState<string>(() => {
+    try {
+      const saved = window.localStorage.getItem(BROWSER_UI_VERSION_KEY);
+      return saved === '2.1.0' ? '2.1.0' : '2.0.0';
+    } catch {
+      return '2.0.0';
+    }
+  });
+  const [availableRelease, setAvailableRelease] = useState<BrowserReleaseUpdate | null>(null);
+  const [isUpdatingBrowser, setIsUpdatingBrowser] = useState(false);
+  const [registryManifest, setRegistryManifest] = useState<RegistryManifest | null>(null);
+  const [isLoadingCatalog, setIsLoadingCatalog] = useState(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [fetchingIds, setFetchingIds] = useState<Record<string, boolean>>({});
+  const [moduleVersions, setModuleVersions] = useState<Record<string, string>>(() => {
+    const init: Record<string, string> = {};
+    for (const mod of BROWSER_MODULES) init[mod.id] = mod.version;
+    return init;
+  });
+  const [moduleSearch, setModuleSearch] = useState('');
+  const [moduleFilter, setModuleFilter] = useState<'all' | 'installed' | 'available' | ModuleCategory>('all');
+  const [storeSearch, setStoreSearch] = useState('');
+  const [storeCategory, setStoreCategory] = useState<'all' | ExtensionCategory>('all');
+  // Start with ZERO pre-installed extensions to save storage; fetch from online store on demand
+  const [installedExtensions, setInstalledExtensions] = useState<BrowserExtension[]>([]);
+  const [customExtName, setCustomExtName] = useState('');
+  const [customExtCode, setCustomExtCode] = useState('');
+  const [updateCheckStatus, setUpdateCheckStatus] = useState<string | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  const isAuroraUi = browserVersion === '2.1.0';
+  const hasBrowserUpdate =
+    availableRelease !== null && availableRelease.latestVersion !== browserVersion;
+
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    window.setTimeout(() => setToastMsg(null), 2400);
+  }, []);
+
+  const resolveRegistryEndpoint = useCallback(
+    (path: string): string => {
+      const workerBase = cloudBuilderUrl?.trim().replace(/\/+$/, '') || '';
+      if (typeof window !== 'undefined') {
+        const publicMeta =
+          document
+            .querySelector('meta[name="modula-public-mode"]')
+            ?.getAttribute('content')
+            ?.trim() === 'true';
+        const host = window.location.hostname.toLowerCase();
+        const isStaticHost =
+          window.location.protocol === 'file:' ||
+          publicMeta ||
+          host.endsWith('.github.io') ||
+          host.endsWith('.bonto.page') ||
+          host.endsWith('.pages.dev');
+        if (isStaticHost) {
+          return workerBase ? `${workerBase}/registry${path}` : '';
+        }
+        return `/api/registry${path}`;
+      }
+      return workerBase ? `${workerBase}/registry${path}` : '';
+    },
+    [cloudBuilderUrl]
+  );
+
+  const fetchOnlineManifest = useCallback(async () => {
+    setIsLoadingCatalog(true);
+    setCatalogError(null);
+    const endpoint = resolveRegistryEndpoint('/manifest');
+    try {
+      if (endpoint) {
+        const res = await fetch(endpoint, { cache: 'no-store' });
+        if (!res.ok) throw new Error(`Registry HTTP ${res.status}`);
+        const data = (await res.json()) as RegistryManifest;
+        setRegistryManifest(data);
+        setAvailableRelease(data.release);
+        return data;
+      }
+      // Standalone file:// fallback when no remote worker URL is configured
+      const fallback = buildRegistryManifest();
+      setRegistryManifest(fallback);
+      setAvailableRelease(fallback.release);
+      return fallback;
+    } catch {
+      const fallback = buildRegistryManifest();
+      setRegistryManifest(fallback);
+      setAvailableRelease(fallback.release);
+      setCatalogError('Using cached registry index (remote server unreachable).');
+      return fallback;
+    } finally {
+      setIsLoadingCatalog(false);
+    }
+  }, [resolveRegistryEndpoint]);
+
+  // Check online registry for available browser updates on mount
+  useEffect(() => {
+    let active = true;
+    const endpoint = resolveRegistryEndpoint('/browser-update');
+    if (endpoint) {
+      fetch(endpoint, { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((rel: BrowserReleaseUpdate | null) => {
+          if (active && rel) setAvailableRelease(rel);
+        })
+        .catch(() => {
+          if (active) setAvailableRelease(BROWSER_RELEASE_UPDATE);
+        });
+    } else {
+      setAvailableRelease(BROWSER_RELEASE_UPDATE);
+    }
+    return () => {
+      active = false;
+    };
+  }, [resolveRegistryEndpoint]);
+
+  // Lazy-fetch the online catalog only when user opens Modules, Ext Store, or Updates
+  useEffect(() => {
+    if (
+      settingsOpen &&
+      (settingsTab === 'modules' || settingsTab === 'store' || settingsTab === 'updates') &&
+      !registryManifest &&
+      !isLoadingCatalog
+    ) {
+      void fetchOnlineManifest();
+    }
+  }, [settingsOpen, settingsTab, registryManifest, isLoadingCatalog, fetchOnlineManifest]);
+
+  const handleFetchAndInstallModule = async (modId: ModuleId, modName: string, isUpdate = false) => {
+    setFetchingIds((prev) => ({ ...prev, [`mod:${modId}`]: true }));
+    try {
+      const endpoint = resolveRegistryEndpoint(`/modules/${encodeURIComponent(modId)}`);
+      let pkg = getRegistryModulePackage(modId);
+      if (endpoint) {
+        const res = await fetch(endpoint, { cache: 'no-store' });
+        if (res.ok) {
+          pkg = await res.json();
+        }
+      }
+      if (!pkg) throw new Error('Module package unavailable');
+      setModuleVersions((prev) => ({ ...prev, [modId]: pkg!.latestVersion }));
+      if (!isUpdate && onToggleModule && !m[modId]) {
+        onToggleModule(modId);
+      }
+      showToast(
+        isUpdate
+          ? `Fetched & updated ${modName} to v${pkg.latestVersion}`
+          : `Fetched ${modName} (${pkg.sizeKb.toFixed(1)} KB) from online`
+      );
+    } catch {
+      showToast(`Failed to fetch ${modName} from online registry`);
+    } finally {
+      setFetchingIds((prev) => ({ ...prev, [`mod:${modId}`]: false }));
+    }
+  };
+
+  const handleUninstallModule = (modId: ModuleId, modName: string) => {
+    if (onToggleModule && m[modId]) {
+      onToggleModule(modId);
+      const freedKb = calculateModuleSizeKb(modId);
+      showToast(`Uninstalled ${modName} (freed ${freedKb.toFixed(1)} KB)`);
+    }
+  };
+
+  const handleFetchAndInstallExtension = async (extId: string, extName: string, isUpdate = false) => {
+    setFetchingIds((prev) => ({ ...prev, [`ext:${extId}`]: true }));
+    try {
+      const endpoint = resolveRegistryEndpoint(`/extensions/${encodeURIComponent(extId)}`);
+      let pkg = getRegistryExtensionPackage(extId);
+      if (endpoint) {
+        const res = await fetch(endpoint, { cache: 'no-store' });
+        if (res.ok) {
+          pkg = await res.json();
+        }
+      }
+      if (!pkg) throw new Error('Extension package unavailable');
+      const hydrated: BrowserExtension = {
+        id: pkg.id,
+        name: pkg.name,
+        category: pkg.category,
+        author: pkg.author,
+        rating: pkg.rating,
+        description: pkg.description,
+        version: pkg.latestVersion,
+        latestVersion: pkg.latestVersion,
+        installed: true,
+        enabled: true,
+        builtIn: pkg.builtIn,
+        script: pkg.script,
+      };
+      setInstalledExtensions((prev) => {
+        const exists = prev.some((x) => x.id === hydrated.id);
+        return exists
+          ? prev.map((x) => (x.id === hydrated.id ? { ...hydrated, enabled: x.enabled } : x))
+          : [hydrated, ...prev];
+      });
+      showToast(
+        isUpdate
+          ? `Fetched & updated ${extName} to v${pkg.latestVersion}`
+          : `Fetched ${extName} (${pkg.sizeKb.toFixed(1)} KB) from store`
+      );
+    } catch {
+      showToast(`Failed to fetch ${extName} from online store`);
+    } finally {
+      setFetchingIds((prev) => ({ ...prev, [`ext:${extId}`]: false }));
+    }
+  };
+
+  const handleApplyBrowserUpdate = async () => {
+    setIsUpdatingBrowser(true);
+    try {
+      const endpoint = resolveRegistryEndpoint('/browser-update');
+      let release = availableRelease ?? BROWSER_RELEASE_UPDATE;
+      if (endpoint) {
+        const res = await fetch(endpoint, { cache: 'no-store' });
+        if (res.ok) {
+          release = (await res.json()) as BrowserReleaseUpdate;
+        }
+      }
+      setAvailableRelease(release);
+      setBrowserVersion(release.latestVersion);
+      try {
+        window.localStorage.setItem(BROWSER_UI_VERSION_KEY, release.latestVersion);
+      } catch {
+        // ignore storage error
+      }
+      setUpdateCheckStatus(`Installed Modula v${release.latestVersion} (${release.releaseName}).`);
+      showToast(`Updated browser to v${release.latestVersion} — ${release.releaseName}`);
+    } catch {
+      showToast('Could not download browser update');
+    } finally {
+      setIsUpdatingBrowser(false);
+    }
+  };
+
+  const storageSummary = useMemo(
+    () => calculateStorageSummary(m, installedExtensions),
+    [m, installedExtensions]
+  );
+
+  // Clear preview-only overrides when studio config changes
+  useEffect(() => {
+    setLocalThemeOverride(null);
+  }, [config.themeMode]);
+  useEffect(() => {
+    setLocalSearchOverride(null);
+  }, [config.searchEngine]);
+  useEffect(() => {
+    setLocalFontOverride(null);
+  }, [config.fontScale]);
+  useEffect(() => {
+    setLocalBottomOverride(null);
+  }, [m['bottom-omnibox']]);
+
+  const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
+  const activeSearchEngine = localSearchOverride ?? config.searchEngine;
+  const activeFontScale = localFontOverride ?? (m['theme-engine'] ? config.fontScale : 100);
+  const isBottomOmnibox = localBottomOverride ?? m['bottom-omnibox'];
+
+  const displayAddressValue = useMemo(() => {
+    if (omniboxFocused || activeTab.url === 'modula://start') {
+      return addressInput;
+    }
+    return activeTab.url.replace(/^https?:\/\//i, '');
+  }, [omniboxFocused, activeTab.url, addressInput]);
+
+  // Keep address bar text synced with active tab URL
+  useEffect(() => {
+    setAddressInput(activeTab.url === 'modula://start' ? '' : activeTab.url);
+  }, [activeTab.id, activeTab.url]);
+
+  // If a module is disabled while its drawer/mode is open, gracefully reset that UI state
+  useEffect(() => {
+    if (!m['reader-mode']) setReaderActive(false);
+    if (!m['quick-find']) {
+      setFindBarOpen(false);
+      setFindQuery('');
+    }
+    if (!m['multi-tab-strip']) {
+      setTabTrayOpen(false);
+      setTabs((prev) => (prev.length > 1 ? [prev.find((t) => t.id === activeTabId) ?? prev[0]] : prev));
+    }
+    if (!m['download-shelf']) setDownloadsOpen(false);
+    if (!m['floating-fab']) setFabMenuOpen(false);
+    if (!m['desktop-ua']) setDesktopModeActive(false);
+  }, [m, activeTabId]);
+
+  const effectiveTheme = localThemeOverride ?? (m['theme-engine'] ? config.themeMode : 'light');
+  const effectiveAccent = m['theme-engine'] ? config.accentColor : '#2563EB';
+  const effectiveRadius = !m['theme-engine']
+    ? 'rounded-lg'
+    : config.cornerRadius === 'sharp'
+      ? 'rounded-sm'
+      : config.cornerRadius === 'pill'
+        ? 'rounded-full'
+        : 'rounded-xl';
+
+  const densityPad = !m['theme-engine']
+    ? 'py-2 px-2.5'
+    : config.density === 'compact'
+      ? 'py-1.5 px-2'
+      : config.density === 'comfortable'
+        ? 'py-3 px-3.5'
+        : 'py-2 px-2.5';
+
+  const chromeBg =
+    effectiveTheme === 'amoled'
+      ? 'bg-[#000000] text-[#F8FAFC] border-[#1F2937]'
+      : effectiveTheme === 'graphite'
+        ? 'bg-[#0F172A] text-[#F8FAFC] border-[#1E293B]'
+        : 'bg-[#FFFFFF] text-[#0F172A] border-[#E4E7EC]';
+
+  const chromeInputBg =
+    effectiveTheme === 'amoled'
+      ? 'bg-[#111111] text-[#F8FAFC] placeholder:text-[#64748B] border-[#262626]'
+      : effectiveTheme === 'graphite'
+        ? 'bg-[#1E293B] text-[#F8FAFC] placeholder:text-[#94A3B8] border-[#334155]'
+        : 'bg-[#F1F5F9] text-[#0F172A] placeholder:text-[#64748B] border-[#E2E8F0]';
+
+  const pageDark = m['force-dark-web'] || effectiveTheme !== 'light';
+  const pageSurfaceBg =
+    effectiveTheme === 'amoled' && pageDark
+      ? 'bg-[#000000] text-[#E5E7EB]'
+      : pageDark
+        ? 'bg-[#0B1120] text-[#E2E8F0]'
+        : 'bg-[#FFFFFF] text-[#0F172A]';
+
+  const resolvedNav = useMemo(
+    () => resolveNavigationInput(activeTab.url, config.searchEngine),
+    [activeTab.url, config.searchEngine]
+  );
+
+  const currentDemoPage = useMemo(
+    () => DEMO_PAGES.find((p) => p.url === resolvedNav.url) ?? null,
+    [resolvedNav.url]
+  );
+
+  // Count Find-in-Page matches on active demo page
+  const findMatchCount = useMemo(() => {
+    const q = findQuery.trim().toLowerCase();
+    if (!q || !currentDemoPage) return 0;
+    const corpus = [
+      currentDemoPage.title,
+      currentDemoPage.subtitle,
+      ...currentDemoPage.sections.flatMap((s) => [s.heading, s.body]),
+    ]
+      .join(' ')
+      .toLowerCase();
+    const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return (corpus.match(new RegExp(escaped, 'gi')) || []).length;
+  }, [findQuery, currentDemoPage]);
+
+  const navigateTo = (rawUrl: string) => {
+    const resolved = resolveNavigationInput(rawUrl, config.searchEngine);
+    setIsLoading(true);
+    const loadDelay = Math.max(90, Math.min(480, Math.round(metrics.avgPageLoadMs / 3.5)));
+
+    setTabs((prev) =>
+      prev.map((tab) => {
+        if (tab.id !== activeTab.id) return tab;
+        const nextHistory = tab.history.slice(0, tab.historyIndex + 1);
+        if (nextHistory[nextHistory.length - 1] !== resolved.url) {
+          nextHistory.push(resolved.url);
+        }
+        return {
+          ...tab,
+          url: resolved.url,
+          title: resolved.title,
+          history: nextHistory,
+          historyIndex: nextHistory.length - 1,
+          frozen: false,
+        };
+      })
+    );
+
+    window.setTimeout(() => {
+      setIsLoading(false);
+    }, loadDelay);
+  };
+
+  const handleGoBack = () => {
+    if (activeTab.historyIndex <= 0) return;
+    const prevUrl = activeTab.history[activeTab.historyIndex - 1];
+    const resolved = resolveNavigationInput(prevUrl, config.searchEngine);
+    setTabs((prev) =>
+      prev.map((tab) =>
+        tab.id === activeTab.id
+          ? {
+              ...tab,
+              historyIndex: tab.historyIndex - 1,
+              url: resolved.url,
+              title: resolved.title,
+            }
+          : tab
+      )
+    );
+  };
+
+  const handleGoForward = () => {
+    if (activeTab.historyIndex >= activeTab.history.length - 1) return;
+    const nextUrl = activeTab.history[activeTab.historyIndex + 1];
+    const resolved = resolveNavigationInput(nextUrl, config.searchEngine);
+    setTabs((prev) =>
+      prev.map((tab) =>
+        tab.id === activeTab.id
+          ? {
+              ...tab,
+              historyIndex: tab.historyIndex + 1,
+              url: resolved.url,
+              title: resolved.title,
+            }
+          : tab
+      )
+    );
+  };
+
+  const handleNewTab = () => {
+    if (!m['multi-tab-strip']) {
+      navigateTo('modula://start');
+      return;
+    }
+    const id = `tab-${Date.now()}`;
+    const newTab: BrowserTab = {
+      id,
+      title: 'New Tab',
+      url: 'modula://start',
+      history: ['modula://start'],
+      historyIndex: 0,
+      frozen: false,
+    };
+    setTabs((prev) => [
+      ...prev.map((t) => (m['tab-freezer'] ? { ...t, frozen: true } : t)),
+      newTab,
+    ]);
+    setActiveTabId(id);
+    setTabTrayOpen(false);
+  };
+
+  const handleSwitchTab = (id: string) => {
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === id ? { ...t, frozen: false } : m['tab-freezer'] ? { ...t, frozen: true } : t
+      )
+    );
+    setActiveTabId(id);
+    setTabTrayOpen(false);
+  };
+
+  const handleCloseTab = (id: string) => {
+    if (tabs.length <= 1) {
+      const fresh = createInitialTab();
+      setTabs([fresh]);
+      setActiveTabId(fresh.id);
+      return;
+    }
+    const remaining = tabs.filter((t) => t.id !== id);
+    setTabs(remaining);
+    if (activeTabId === id) {
+      setActiveTabId(remaining[remaining.length - 1].id);
+    }
+  };
+
+  const handleBurnSession = () => {
+    const fresh = createInitialTab();
+    setTabs([fresh]);
+    setActiveTabId(fresh.id);
+    setDownloads([]);
+    setFindQuery('');
+    setFindBarOpen(false);
+    setReaderActive(false);
+    setBurnMessage('Session cookies, cache, and tabs wiped.');
+    window.setTimeout(() => setBurnMessage(null), 2200);
+  };
+
+  const handleTriggerDownload = (filename: string, sizeLabel: string) => {
+    const id = `dl-${Date.now()}`;
+    setDownloads((prev) => [
+      { id, filename, sizeLabel, progress: 35, status: 'downloading' },
+      ...prev,
+    ]);
+    if (m['download-shelf']) {
+      setDownloadsOpen(true);
+    }
+    window.setTimeout(() => {
+      setDownloads((prev) =>
+        prev.map((d) => (d.id === id ? { ...d, progress: 100, status: 'completed' } : d))
+      );
+    }, 500);
+  };
+
+  const handleOmniboxSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    navigateTo(addressInput);
+  };
+
+  // Safe scoped custom CSS injection inside the simulated browser viewport
+  const scopedCustomCss = useMemo(() => {
+    if (!m['custom-css-injector'] || !config.customCss.trim()) return '';
+    // Prefix simple selectors safely under .modula-page-surface
+    return `.modula-page-surface { ${config.customCss.replace(/<\/style>/gi, '')} }`;
+  }, [m, config.customCss]);
+
+  const omniboxBlock = (
+    <div
+      className={`border-y first:border-t-0 last:border-b-0 transition-all duration-200 ${chromeBg} ${
+        isAuroraUi ? 'px-3 py-2.5 backdrop-blur-md' : densityPad
+      }`}
+    >
+      <form onSubmit={handleOmniboxSubmit} className="flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={handleGoBack}
+          disabled={activeTab.historyIndex <= 0}
+          aria-label="Browser Back"
+          className={`w-7 h-8 flex items-center justify-center opacity-80 hover:opacity-100 disabled:opacity-30 cursor-pointer shrink-0 transition-colors ${
+            isAuroraUi ? 'rounded-xl hover:bg-current/10' : 'rounded-md'
+          }`}
+        >
+          <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+        </button>
+
+        <div
+          className={`flex-1 min-w-0 flex items-center gap-1.5 border transition-all duration-150 ${chromeInputBg} ${
+            isAuroraUi
+              ? 'h-10 px-3 rounded-2xl shadow-sm ring-1 ring-inset ring-white/5'
+              : `h-9 px-2.5 ${effectiveRadius}`
+          }`}
+          style={
+            isAuroraUi && omniboxFocused
+              ? { borderColor: effectiveAccent, boxShadow: `0 0 0 2px ${effectiveAccent}26` }
+              : undefined
+          }
+        >
+          {m['ad-tracker-shield'] && (
+            <span
+              title="Ad & Tracker Shield active"
+              className="inline-flex items-center gap-0.5 text-[11px] font-mono text-[#16A34A] shrink-0"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+              {currentDemoPage ? (
+                <span className="tabular-nums">{currentDemoPage.trackerCount}</span>
+              ) : null}
+            </span>
+          )}
+          <label htmlFor="preview-omnibox-input" className="sr-only">
+            Address or search bar
+          </label>
+          <input
+            id="preview-omnibox-input"
+            type="text"
+            value={displayAddressValue}
+            onFocus={() => setOmniboxFocused(true)}
+            onBlur={() => setOmniboxFocused(false)}
+            onChange={(e) => setAddressInput(e.target.value)}
+            placeholder={`Search ${SEARCH_ENGINES[activeSearchEngine].name} or URL`}
+            className="w-full min-w-0 bg-transparent text-xs font-mono focus:outline-none truncate"
+          />
+          <button
+            type="button"
+            onClick={() => navigateTo(activeTab.url)}
+            aria-label="Reload page"
+            className="opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+          >
+            <RotateCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
+          </button>
+        </div>
+
+        {/* Modular Toolbar Controls */}
+        {m['reader-mode'] && currentDemoPage && (
+          <button
+            type="button"
+            onClick={() => setReaderActive((v) => !v)}
+            aria-label="Toggle Reader Mode"
+            aria-pressed={readerActive}
+            style={readerActive ? { backgroundColor: effectiveAccent, color: '#FFFFFF' } : undefined}
+            className={`w-7 h-8 flex items-center justify-center opacity-85 hover:opacity-100 cursor-pointer shrink-0 ${
+              isAuroraUi ? 'rounded-xl hover:bg-current/10' : 'rounded-md'
+            }`}
+          >
+            <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+        )}
+
+        {m['quick-find'] && (
+          <button
+            type="button"
+            onClick={() => setFindBarOpen((v) => !v)}
+            aria-label="Find in page"
+            aria-pressed={findBarOpen}
+            style={findBarOpen ? { backgroundColor: effectiveAccent, color: '#FFFFFF' } : undefined}
+            className={`w-7 h-8 flex items-center justify-center opacity-85 hover:opacity-100 cursor-pointer shrink-0 ${
+              isAuroraUi ? 'rounded-xl hover:bg-current/10' : 'rounded-md'
+            }`}
+          >
+            <Search className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+        )}
+
+        {m['multi-tab-strip'] && (
+          <button
+            type="button"
+            onClick={() => setTabTrayOpen((v) => !v)}
+            aria-label={`Open tabs (${tabs.length})`}
+            className={`w-7 h-7 flex items-center justify-center border border-current/25 font-mono text-[11px] font-semibold tabular-nums cursor-pointer shrink-0 ${
+              isAuroraUi ? 'rounded-lg' : 'rounded-md'
+            }`}
+          >
+            {tabs.length}
+          </button>
+        )}
+
+        {m['privacy-vault'] && (
+          <button
+            type="button"
+            onClick={handleBurnSession}
+            aria-label="Burn browser session"
+            title="One-Tap Session Burn"
+            className={`w-7 h-8 flex items-center justify-center text-[#DC2626] hover:bg-[#DC2626]/10 cursor-pointer shrink-0 ${
+              isAuroraUi ? 'rounded-xl' : 'rounded-md'
+            }`}
+          >
+            <Flame className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={() => setSettingsOpen((v) => !v)}
+          aria-label="Browser settings and extensions"
+          aria-pressed={settingsOpen}
+          title={hasBrowserUpdate ? 'Browser Settings (Update v2.1.0 available)' : 'Browser Settings & Extensions'}
+          style={settingsOpen ? { backgroundColor: effectiveAccent, color: '#FFFFFF' } : undefined}
+          className={`relative w-7 h-8 flex items-center justify-center opacity-85 hover:opacity-100 cursor-pointer shrink-0 ${
+            isAuroraUi ? 'rounded-xl hover:bg-current/10' : 'rounded-md'
+          }`}
+        >
+          <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+          {hasBrowserUpdate && !settingsOpen && (
+            <span
+              aria-hidden="true"
+              style={{ backgroundColor: effectiveAccent }}
+              className="absolute -top-0.5 -right-0.5 w-3.5 h-3.5 rounded-full text-[8px] font-bold text-white flex items-center justify-center"
+            >
+              1
+            </span>
+          )}
+        </button>
+      </form>
+
+      {/* Secondary compact tool row when Desktop UA, Share, Translate, or Download Shelf are enabled */}
+      {(m['desktop-ua'] || m['download-shelf'] || m['qr-share'] || m['page-translator']) && (
+        <div className="mt-1.5 pt-1.5 border-t border-current/10 flex items-center justify-between gap-2 text-[11px]">
+          <div className="flex items-center gap-2.5 overflow-x-auto no-scrollbar">
+            <button
+              type="button"
+              onClick={() => navigateTo('modula://start')}
+              aria-label="Browser Home"
+              className="inline-flex items-center gap-1 opacity-75 hover:opacity-100 cursor-pointer shrink-0"
+            >
+              <Home className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Home</span>
+            </button>
+            {m['desktop-ua'] && (
+              <button
+                type="button"
+                onClick={() => setDesktopModeActive((v) => !v)}
+                aria-pressed={desktopModeActive}
+                className="inline-flex items-center gap-1 opacity-80 hover:opacity-100 cursor-pointer shrink-0"
+                style={desktopModeActive ? { color: effectiveAccent } : undefined}
+              >
+                {desktopModeActive ? (
+                  <Monitor className="w-3.5 h-3.5" aria-hidden="true" />
+                ) : (
+                  <Smartphone className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span>{desktopModeActive ? 'Desktop' : 'Mobile'}</span>
+              </button>
+            )}
+            {m['qr-share'] && (
+              <button
+                type="button"
+                onClick={() => showToast(`Link ready to share: ${activeTab.url}`)}
+                className="inline-flex items-center gap-1 opacity-80 hover:opacity-100 cursor-pointer shrink-0"
+              >
+                <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Share</span>
+              </button>
+            )}
+            {m['page-translator'] && (
+              <button
+                type="button"
+                onClick={() => showToast('Page Translator ready on real websites')}
+                className="inline-flex items-center gap-1 opacity-80 hover:opacity-100 cursor-pointer shrink-0"
+              >
+                <Languages className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Translate</span>
+              </button>
+            )}
+          </div>
+
+          {m['download-shelf'] && (
+            <button
+              type="button"
+              onClick={() => setDownloadsOpen((v) => !v)}
+              aria-label="Toggle Downloads Tray"
+              className="inline-flex items-center gap-1 opacity-80 hover:opacity-100 cursor-pointer tabular-nums shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>({downloads.length})</span>
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
+  const tabStripBlock = m['multi-tab-strip'] ? (
+    <div
+      className={`border-b flex items-center gap-1.5 overflow-x-auto no-scrollbar ${chromeBg} ${
+        isAuroraUi ? 'px-3 py-2' : 'px-2 py-1.5'
+      }`}
+    >
+      {tabs.map((tab) => {
+        const isCurrent = tab.id === activeTab.id;
+        return (
+          <div
+            key={tab.id}
+            style={isAuroraUi && isCurrent ? { borderColor: `${effectiveAccent}66` } : undefined}
+            className={`group flex items-center gap-1.5 text-[11px] max-w-[138px] shrink-0 transition-all ${
+              isAuroraUi
+                ? isCurrent
+                  ? 'pl-3 pr-1.5 py-1 rounded-full bg-current/10 border font-semibold shadow-xs'
+                  : 'pl-2.5 pr-1.5 py-1 rounded-full opacity-65 hover:opacity-100'
+                : isCurrent
+                  ? 'pl-2.5 pr-1 py-1 rounded-md bg-current/12 font-semibold'
+                  : 'pl-2.5 pr-1 py-1 rounded-md opacity-70 hover:opacity-100'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => handleSwitchTab(tab.id)}
+              className="truncate text-left cursor-pointer"
+            >
+              {tab.title}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleCloseTab(tab.id)}
+              aria-label={`Close tab ${tab.title}`}
+              className="p-0.5 rounded-full hover:bg-current/15 cursor-pointer shrink-0"
+            >
+              <X className="w-3 h-3" aria-hidden="true" />
+            </button>
+          </div>
+        );
+      })}
+      <button
+        type="button"
+        onClick={handleNewTab}
+        aria-label="Open new browser tab"
+        className={`w-6 h-6 flex items-center justify-center hover:bg-current/10 cursor-pointer shrink-0 ${
+          isAuroraUi ? 'rounded-full border border-current/15' : 'rounded-md'
+        }`}
+      >
+        <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+      </button>
+    </div>
+  ) : null;
+
+  const findBarBlock =
+    m['quick-find'] && findBarOpen ? (
+      <div className={`px-3 py-1.5 border-b flex items-center gap-2 text-xs ${chromeBg}`}>
+        <label htmlFor="find-in-page-input" className="sr-only">
+          Find text in page
+        </label>
+        <input
+          id="find-in-page-input"
+          type="text"
+          value={findQuery}
+          onChange={(e) => setFindQuery(e.target.value)}
+          placeholder="Find in page (try 'Chromium')..."
+          className={`flex-1 px-2 py-1 text-xs rounded border ${chromeInputBg} focus:outline-none`}
+        />
+        <span className="font-mono text-[11px] tabular-nums opacity-75 shrink-0">
+          {findMatchCount} matches
+        </span>
+        <button
+          type="button"
+          onClick={() => {
+            setFindBarOpen(false);
+            setFindQuery('');
+          }}
+          aria-label="Close find bar"
+          className="p-1 cursor-pointer"
+        >
+          <X className="w-3.5 h-3.5" aria-hidden="true" />
+        </button>
+      </div>
+    ) : null;
+
+  const deviceShell = (
+    <div
+      data-testid="live-browser-preview"
+      className={`flex flex-col overflow-hidden border border-[#1E293B] bg-[#0B1120] shadow-xl ${
+        isFullscreen
+          ? 'w-full max-w-[460px] h-[86vh] rounded-[32px] p-2.5'
+          : 'w-full max-w-[388px] h-[560px] xl:h-[580px] rounded-[30px] p-2.5'
+      }`}
+    >
+      {/* Android Screen Interior */}
+      <div className="relative flex-1 flex flex-col rounded-[22px] overflow-hidden bg-white">
+        {/* Android Status Bar */}
+        <div
+          className={`px-4 py-1.5 flex items-center justify-between text-[11px] font-mono tabular-nums select-none ${
+            effectiveTheme === 'light'
+              ? 'bg-white text-[#0F172A]'
+              : effectiveTheme === 'amoled'
+                ? 'bg-black text-white'
+                : 'bg-[#0F172A] text-white'
+          }`}
+        >
+          <span>14:40</span>
+          <span className="text-[10px] opacity-75 truncate max-w-[160px]">{config.appName}</span>
+          <span>5G · 94%</span>
+        </div>
+
+        {/* Loading Progress Hairline */}
+        <div className="h-0.5 w-full bg-transparent overflow-hidden">
+          {isLoading && (
+            <div
+              className="h-full w-2/3 animate-pulse"
+              style={{ backgroundColor: effectiveAccent }}
+            />
+          )}
+        </div>
+
+        {/* Multi-Tab Strip (if enabled) */}
+        {tabStripBlock}
+
+        {/* Top Omnibox (when bottom-omnibox is OFF) */}
+        {!isBottomOmnibox && omniboxBlock}
+
+        {/* Find in Page Bar */}
+        {findBarBlock}
+
+        {/* Burn Confirmation Banner */}
+        {burnMessage && (
+          <div
+            role="status"
+            className="px-3 py-1.5 bg-[#DC2626] text-white text-[11px] font-medium text-center"
+          >
+            {burnMessage}
+          </div>
+        )}
+
+        {/* Toast feedback banner */}
+        {toastMsg && (
+          <div
+            role="status"
+            style={{ backgroundColor: effectiveAccent }}
+            className="px-3 py-1.5 text-white text-[11px] font-medium text-center truncate"
+          >
+            {toastMsg}
+          </div>
+        )}
+
+        {/* Main WebView Viewport */}
+        <div
+          className={`relative flex-1 overflow-y-auto modula-page-surface transition-colors ${pageSurfaceBg} ${
+            m['dyslexia-font'] ? 'tracking-wide leading-relaxed' : ''
+          } ${m['serif-article-font'] ? 'font-serif' : ''}`}
+          style={{
+            fontSize: `${activeFontScale}%`,
+            filter: [
+              m['blue-light-filter'] ? 'sepia(0.22)' : '',
+              m['grayscale-focus'] ? 'grayscale(1)' : '',
+              m['high-contrast-web'] ? 'contrast(1.15)' : '',
+              m['oled-dimmer'] ? 'brightness(0.78)' : '',
+            ]
+              .filter(Boolean)
+              .join(' ') || undefined,
+          }}
+        >
+          {m['reading-progress-bar'] && resolvedNav.kind === 'demo' && (
+            <div className="sticky top-0 left-0 right-0 h-0.5 z-10 bg-current/10">
+              <div className="h-full w-1/2" style={{ backgroundColor: effectiveAccent }} />
+            </div>
+          )}
+          {scopedCustomCss && <style>{scopedCustomCss}</style>}
+
+          {/* START PAGE (modula://start) */}
+          {resolvedNav.kind === 'start' && (
+            <div
+              className="p-5 flex flex-col min-h-full relative"
+              style={
+                isAuroraUi
+                  ? {
+                      backgroundImage: `radial-gradient(ellipse 90% 42% at 50% -6%, ${effectiveAccent}${
+                        pageDark ? '29' : '1A'
+                      }, transparent 72%)`,
+                    }
+                  : undefined
+              }
+            >
+              <div className={`mt-2.5 mb-5 flex items-center gap-3.5 ${isAuroraUi ? 'mt-4 mb-6' : ''}`}>
+                <img
+                  src={`data:image/png;base64,${MODULA_LAUNCHER_ICON_PNG_B64}`}
+                  alt={`${config.appName} logo`}
+                  className={
+                    isAuroraUi
+                      ? 'w-12 h-12 rounded-2xl border border-current/15 shadow-md shrink-0'
+                      : 'w-11 h-11 rounded-xl border border-current/15 shrink-0'
+                  }
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <h3
+                      className={`font-display font-bold tracking-tight truncate ${
+                        isAuroraUi ? 'text-[22px]' : 'text-xl'
+                      }`}
+                    >
+                      {config.appName}
+                    </h3>
+                    <span className="text-[10px] font-mono opacity-60 shrink-0">
+                      v{browserVersion}
+                    </span>
+                  </div>
+                  <p className="text-[11px] opacity-65 mt-0.5 font-mono tabular-nums">
+                    {metrics.enabledCount}/60 modules · {storageSummary.savedKb.toFixed(0)} KB saved online
+                  </p>
+                  {hasBrowserUpdate && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSettingsTab('updates');
+                        setSettingsOpen(true);
+                      }}
+                      style={{ color: effectiveAccent }}
+                      className="mt-1 text-[11px] font-semibold hover:underline cursor-pointer text-left"
+                    >
+                      Update v{availableRelease.latestVersion} ({availableRelease.releaseName}) available →
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Quick Start Search Box */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const form = e.currentTarget;
+                  const input = form.elements.namedItem('startQuery') as HTMLInputElement;
+                  if (input?.value.trim()) {
+                    navigateTo(input.value);
+                  }
+                }}
+                className="mb-6"
+              >
+                <label htmlFor="start-page-search" className="sr-only">
+                  Search the web
+                </label>
+                <div
+                  className={`flex items-center gap-2 border transition-all ${
+                    isAuroraUi
+                      ? `pl-3.5 pr-1.5 py-1.5 rounded-2xl shadow-sm ${
+                          pageDark
+                            ? 'bg-[#111827]/90 border-white/10 text-white'
+                            : 'bg-white border-[#CBD5E1] text-[#0F172A]'
+                        }`
+                      : `px-3 py-2.5 ${effectiveRadius} ${
+                          pageDark
+                            ? 'bg-[#111827] border-[#1F2937] text-white'
+                            : 'bg-[#F8FAFC] border-[#E2E8F0] text-[#0F172A]'
+                        }`
+                  }`}
+                >
+                  <Search className="w-4 h-4 opacity-50 shrink-0" aria-hidden="true" />
+                  <input
+                    id="start-page-search"
+                    name="startQuery"
+                    type="text"
+                    placeholder={`Search ${SEARCH_ENGINES[activeSearchEngine].name}...`}
+                    className="w-full bg-transparent text-xs focus:outline-none py-1"
+                  />
+                  {isAuroraUi && (
+                    <button
+                      type="submit"
+                      style={{ backgroundColor: effectiveAccent }}
+                      className="px-3 py-1.5 rounded-xl text-[11px] font-semibold text-white shrink-0 cursor-pointer"
+                    >
+                      Go
+                    </button>
+                  )}
+                </div>
+              </form>
+
+              {/* Speed Dial Grid (ONLY when speed-dial module is ON) */}
+              {m['speed-dial'] ? (
+                <div data-testid="preview-speed-dial" className="space-y-3">
+                  <div className="flex items-center justify-between text-[11px] opacity-60">
+                    <span className="font-medium">Speed Dial</span>
+                    <span className="text-[10px]">.demo links preview-only</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {config.shortcuts.map((sc) => (
+                      <button
+                        key={sc.id}
+                        type="button"
+                        onClick={() => navigateTo(sc.url)}
+                        className={`border text-left transition-all duration-150 cursor-pointer ${
+                          isAuroraUi
+                            ? `p-3.5 rounded-2xl shadow-xs hover:-translate-y-0.5 ${
+                                pageDark
+                                  ? 'bg-[#111827]/85 border-white/10 hover:border-white/20'
+                                  : 'bg-white border-[#E2E8F0] hover:border-[#94A3B8]'
+                              }`
+                            : `p-3 ${effectiveRadius} ${
+                                pageDark
+                                  ? 'bg-[#111827]/90 border-[#1F2937] hover:border-[#374151]'
+                                  : 'bg-[#F8FAFC] border-[#E2E8F0] hover:border-[#CBD5E1]'
+                              }`
+                        }`}
+                      >
+                        <span
+                          className={`${
+                            isAuroraUi ? 'w-8 h-8 rounded-xl shadow-xs mb-2.5' : 'w-7 h-7 rounded-md mb-2'
+                          } text-white text-xs font-bold flex items-center justify-center`}
+                          style={{ backgroundColor: sc.accent }}
+                        >
+                          {sc.letter}
+                        </span>
+                        <div className="text-xs font-semibold truncate">{sc.title}</div>
+                        <div className="text-[10px] font-mono opacity-60 truncate mt-0.5">
+                          {sc.url.replace(/^https?:\/\//, '')}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div
+                  data-testid="preview-bare-start"
+                  className={`p-4 border border-dashed text-xs leading-relaxed opacity-75 ${effectiveRadius} ${
+                    pageDark ? 'border-[#1F2937]' : 'border-[#CBD5E1]'
+                  }`}
+                >
+                  <p className="font-semibold">Bare-Metal Launch Active</p>
+                  <p className="mt-1">
+                    Speed Dial & Bookmarks module is disabled, saving 28 ms at startup and 9.4 MB RAM. Enter any search or tap a quick test page below:
+                  </p>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => navigateTo(DEMO_PAGES[0].url)}
+                      style={{ color: effectiveAccent }}
+                      className="text-xs font-semibold underline cursor-pointer"
+                    >
+                      Open TechPulse Demo
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => navigateTo(DEMO_PAGES[3].url)}
+                      style={{ color: effectiveAccent }}
+                      className="text-xs font-semibold underline cursor-pointer"
+                    >
+                      Open Speed Lab
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* BUILT-IN DEMO PAGE VIEW */}
+          {resolvedNav.kind === 'demo' && currentDemoPage && (
+            <article
+              data-testid="preview-demo-article"
+              className={`p-4 space-y-4 ${
+                readerActive ? 'max-w-[34ch] mx-auto font-serif leading-relaxed' : ''
+              }`}
+            >
+              {/* Sponsored Ad Banner — AUTOMATICALLY STRIPPED WHEN AD SHIELD IS ON! */}
+              {!readerActive && !m['ad-tracker-shield'] && (
+                <div
+                  data-testid="preview-ad-banner"
+                  className="p-3 rounded-lg bg-[#FEF3C7] border border-[#F59E0B]/40 text-[#92400E] text-[11px]"
+                >
+                  <div className="font-semibold">Ad Banner (Unblocked)</div>
+                  <p className="mt-0.5">{currentDemoPage.adBannerText}</p>
+                </div>
+              )}
+
+              {readerActive && (
+                <div
+                  data-testid="preview-reader-indicator"
+                  className="text-[11px] font-sans font-medium opacity-70 pb-2 border-b border-current/15 flex items-center justify-between"
+                >
+                  <span>Reader Mode Active</span>
+                  <button
+                    type="button"
+                    onClick={() => setReaderActive(false)}
+                    style={{ color: effectiveAccent }}
+                    className="font-semibold cursor-pointer"
+                  >
+                    Exit Reader
+                  </button>
+                </div>
+              )}
+
+              <header className="space-y-1.5">
+                <div className="text-[11px] font-mono opacity-60">
+                  {currentDemoPage.domain} · {currentDemoPage.readTime}
+                </div>
+                <h1 className="font-display text-lg font-bold leading-snug">
+                  {highlightMatches(currentDemoPage.title, findQuery)}
+                </h1>
+                <p className="text-xs opacity-75 leading-relaxed">
+                  {highlightMatches(currentDemoPage.subtitle, findQuery)}
+                </p>
+              </header>
+
+              {/* Engine Optimization Summary inside page */}
+              {!readerActive && (
+                <div
+                  className={`p-2.5 border text-[11px] font-mono tabular-nums flex flex-wrap gap-x-2 gap-y-1 ${effectiveRadius} ${
+                    pageDark
+                      ? 'bg-[#111827] border-[#1F2937]'
+                      : 'bg-[#F8FAFC] border-[#E2E8F0]'
+                  }`}
+                >
+                  <span>
+                    {m['ad-tracker-shield']
+                      ? `${currentDemoPage.trackerCount} trackers blocked`
+                      : `${currentDemoPage.trackerCount} trackers running`}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>{m['script-lite'] ? 'JS Diet ON' : 'Full JS'}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{m['image-lazy'] ? 'Lazy Media' : 'Eager Media'}</span>
+                </div>
+              )}
+
+              <div
+                className={
+                  desktopModeActive && !readerActive
+                    ? 'grid grid-cols-2 gap-3 text-[11px]'
+                    : 'space-y-3.5 text-xs'
+                }
+              >
+                {currentDemoPage.sections.map((sec) => (
+                  <section key={sec.heading} className="space-y-1">
+                    <h2 className="font-semibold text-[13px]">
+                      {highlightMatches(sec.heading, findQuery)}
+                    </h2>
+                    <p className="opacity-85 leading-relaxed">
+                      {highlightMatches(sec.body, findQuery)}
+                    </p>
+                  </section>
+                ))}
+              </div>
+
+              {/* Sample Downloadable File */}
+              {currentDemoPage.downloadSample && !readerActive && (
+                <div
+                  className={`p-3 border flex items-center justify-between gap-2 ${effectiveRadius} ${
+                    pageDark
+                      ? 'bg-[#111827] border-[#1F2937]'
+                      : 'bg-[#F8FAFC] border-[#E2E8F0]'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium truncate">
+                      {currentDemoPage.downloadSample.filename}
+                    </div>
+                    <div className="text-[10px] font-mono opacity-60">
+                      {currentDemoPage.downloadSample.sizeLabel}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleTriggerDownload(
+                        currentDemoPage.downloadSample!.filename,
+                        currentDemoPage.downloadSample!.sizeLabel
+                      )
+                    }
+                    style={{ backgroundColor: effectiveAccent }}
+                    className="px-2.5 py-1.5 text-[11px] font-semibold text-white rounded-md cursor-pointer shrink-0"
+                  >
+                    Download
+                  </button>
+                </div>
+              )}
+            </article>
+          )}
+
+          {/* SEARCH RESULTS PAGE */}
+          {resolvedNav.kind === 'search' && (
+            <div className="p-4 space-y-4">
+              <div className="border-b border-current/10 pb-2.5">
+                <div className="text-[11px] font-mono opacity-60">
+                  {SEARCH_ENGINES[config.searchEngine].name} · Simulated fast results
+                </div>
+                <h3 className="text-sm font-semibold mt-0.5">
+                  Results for "{resolvedNav.query}"
+                </h3>
+              </div>
+
+              <div className="space-y-3">
+                {DEMO_PAGES.map((page) => (
+                  <button
+                    key={page.url}
+                    type="button"
+                    onClick={() => navigateTo(page.url)}
+                    className="block w-full text-left space-y-0.5 cursor-pointer group"
+                  >
+                    <div className="text-[10px] font-mono opacity-60">{page.url}</div>
+                    <div
+                      style={{ color: effectiveAccent }}
+                      className="text-xs font-semibold group-hover:underline"
+                    >
+                      {page.title}
+                    </div>
+                    <p className="text-[11px] opacity-75 line-clamp-2">{page.subtitle}</p>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* EXTERNAL URL FALLBACK VIEW */}
+          {resolvedNav.kind === 'external' && (
+            <div className="p-5 space-y-3 text-xs">
+              <div className="font-mono text-[11px] opacity-60 truncate">{resolvedNav.url}</div>
+              <h3 className="text-sm font-semibold">Live External URL Ready on Android APK</h3>
+              <p className="opacity-75 leading-relaxed">
+                In the compiled Android APK, AndroidX Chromium WebView loads{' '}
+                <span className="font-mono">{resolvedNav.title}</span> natively with your active speed modules. Many external sites block web-in-web iframes via X-Frame-Options.
+              </p>
+              <div className="flex flex-wrap gap-2 pt-2">
+                <a
+                  href={resolvedNav.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ backgroundColor: effectiveAccent }}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white rounded-lg"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Open in System Tab</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => navigateTo(DEMO_PAGES[0].url)}
+                  className="px-3 py-2 text-xs font-medium border border-current/20 rounded-lg cursor-pointer"
+                >
+                  Try Built-in Demo Page
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* FLOATING QUICK ACTION BUTTON MODULE */}
+          {m['floating-fab'] && (
+            <div className="sticky bottom-3 float-right mr-3 mb-2 z-10 flex flex-col items-end gap-1.5">
+              {fabMenuOpen && (
+                <div
+                  className={`p-1.5 rounded-xl border shadow-lg flex flex-col gap-1 text-[11px] font-medium ${chromeBg}`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigateTo(activeTab.url);
+                      setFabMenuOpen(false);
+                    }}
+                    className="px-2.5 py-1.5 text-left rounded hover:bg-current/10 cursor-pointer whitespace-nowrap"
+                  >
+                    Reload Page
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleNewTab();
+                      setFabMenuOpen(false);
+                    }}
+                    className="px-2.5 py-1.5 text-left rounded hover:bg-current/10 cursor-pointer whitespace-nowrap"
+                  >
+                    New Tab
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigateTo('modula://start');
+                      setFabMenuOpen(false);
+                    }}
+                    className="px-2.5 py-1.5 text-left rounded hover:bg-current/10 cursor-pointer whitespace-nowrap"
+                  >
+                    Home
+                  </button>
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => setFabMenuOpen((v) => !v)}
+                aria-label="Floating quick actions"
+                style={{ backgroundColor: effectiveAccent }}
+                className="w-10 h-10 rounded-full text-white shadow-lg flex items-center justify-center cursor-pointer active:scale-95 transition-transform"
+              >
+                <Sparkles className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
+          {/* TAB TRAY OVERLAY */}
+          {m['multi-tab-strip'] && tabTrayOpen && (
+            <div className={`absolute inset-0 z-20 p-4 flex flex-col ${chromeBg}`}>
+              <div className="flex items-center justify-between pb-3 border-b border-current/10">
+                <span className="text-xs font-semibold flex items-center gap-1.5">
+                  <Layers className="w-3.5 h-3.5" aria-hidden="true" />
+                  Open Tabs ({tabs.length})
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleNewTab}
+                    style={{ backgroundColor: effectiveAccent }}
+                    className="px-2.5 py-1 text-[11px] font-semibold text-white rounded-md cursor-pointer"
+                  >
+                    New Tab
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTabTrayOpen(false)}
+                    aria-label="Close tab tray"
+                    className="p-1 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+              <div className="mt-3 space-y-2 overflow-y-auto flex-1">
+                {tabs.map((tab) => (
+                  <div
+                    key={tab.id}
+                    className={`p-2.5 rounded-lg border flex items-center justify-between gap-2 ${
+                      tab.id === activeTab.id
+                        ? 'border-current/40 bg-current/5'
+                        : 'border-current/15'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchTab(tab.id)}
+                      className="text-left min-w-0 flex-1 cursor-pointer"
+                    >
+                      <div className="text-xs font-semibold truncate">{tab.title}</div>
+                      <div className="text-[10px] font-mono opacity-60 truncate">
+                        {tab.url}
+                        {tab.frozen ? ' · Frozen (RAM reclaimed)' : ''}
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleCloseTab(tab.id)}
+                      aria-label={`Close ${tab.title}`}
+                      className="p-1 opacity-70 hover:opacity-100 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* DOWNLOADS DRAWER OVERLAY */}
+          {m['download-shelf'] && downloadsOpen && (
+            <div className={`absolute inset-x-0 bottom-0 z-20 p-3.5 border-t shadow-lg ${chromeBg}`}>
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-xs font-semibold">Download Queue</span>
+                <button
+                  type="button"
+                  onClick={() => setDownloadsOpen(false)}
+                  aria-label="Close downloads tray"
+                  className="p-1 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              </div>
+              {downloads.length === 0 ? (
+                <p className="text-[11px] opacity-65 py-2">
+                  No downloads yet. Open any demo article and tap Download to test the queue.
+                </p>
+              ) : (
+                <ul className="space-y-2 max-h-32 overflow-y-auto">
+                  {downloads.map((dl) => (
+                    <li key={dl.id} className="text-[11px] space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium truncate">{dl.filename}</span>
+                        <span className="font-mono opacity-70 shrink-0">
+                          {dl.status === 'completed' ? dl.sizeLabel : `${dl.progress}%`}
+                        </span>
+                      </div>
+                      <div className="h-1 bg-current/10 rounded-full overflow-hidden">
+                        <div
+                          className="h-full transition-all duration-300"
+                          style={{
+                            width: `${dl.progress}%`,
+                            backgroundColor: effectiveAccent,
+                          }}
+                        />
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+          {/* IN-BROWSER SETTINGS, EXTENSIONS & UPDATES OVERLAY */}
+          {settingsOpen && (
+            <div className={`absolute inset-0 z-30 flex flex-col ${chromeBg}`}>
+              <div className="px-3.5 py-2.5 border-b border-current/10 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <img
+                    src={`data:image/png;base64,${MODULA_LAUNCHER_ICON_PNG_B64}`}
+                    alt="Modula"
+                    className="w-5 h-5 rounded shrink-0"
+                  />
+                  <span className="text-xs font-semibold truncate">{config.appName} Settings</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(false)}
+                  aria-label="Close browser settings"
+                  className="p-1 cursor-pointer"
+                >
+                  <X className="w-4 h-4" aria-hidden="true" />
+                </button>
+              </div>
+
+              {/* Settings Sub-tabs */}
+              <div className="px-2.5 pt-2 border-b border-current/10 flex items-center gap-2.5 text-[11px] font-medium overflow-x-auto no-scrollbar">
+                {(
+                  [
+                    { id: 'general', label: 'General' },
+                    { id: 'modules', label: `Modules (${metrics.enabledCount})` },
+                    { id: 'store', label: 'Ext Store' },
+                    { id: 'updates', label: 'Updates' },
+                  ] as const
+                ).map((tabSpec) => {
+                  const active = settingsTab === tabSpec.id;
+                  return (
+                    <button
+                      key={tabSpec.id}
+                      type="button"
+                      onClick={() => setSettingsTab(tabSpec.id)}
+                      style={active ? { borderColor: effectiveAccent, color: effectiveAccent } : undefined}
+                      className={`pb-2 border-b-2 whitespace-nowrap cursor-pointer ${
+                        active ? 'font-semibold' : 'border-transparent opacity-65 hover:opacity-100'
+                      }`}
+                    >
+                      {tabSpec.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div key={settingsTab} className="flex-1 overflow-y-auto p-3.5 space-y-3 text-xs">
+                {settingsTab === 'general' && (
+                  <>
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-semibold opacity-75">Theme</div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(['light', 'graphite', 'amoled'] as BrowserThemeMode[]).map((t) => (
+                          <button
+                            key={t}
+                            type="button"
+                            onClick={() => setLocalThemeOverride(t)}
+                            style={effectiveTheme === t ? { borderColor: effectiveAccent } : undefined}
+                            className={`py-1.5 rounded-md border text-[11px] capitalize cursor-pointer ${
+                              effectiveTheme === t ? 'font-semibold' : 'border-current/15 opacity-75'
+                            }`}
+                          >
+                            {t}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-semibold opacity-75">Omnibox Position</div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setLocalBottomOverride(true)}
+                          style={isBottomOmnibox ? { borderColor: effectiveAccent } : undefined}
+                          className={`py-1.5 rounded-md border text-[11px] cursor-pointer ${
+                            isBottomOmnibox ? 'font-semibold' : 'border-current/15 opacity-75'
+                          }`}
+                        >
+                          Bottom Bar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setLocalBottomOverride(false)}
+                          style={!isBottomOmnibox ? { borderColor: effectiveAccent } : undefined}
+                          className={`py-1.5 rounded-md border text-[11px] cursor-pointer ${
+                            !isBottomOmnibox ? 'font-semibold' : 'border-current/15 opacity-75'
+                          }`}
+                        >
+                          Top Bar
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-semibold opacity-75">Search Engine</div>
+                      <select
+                        value={activeSearchEngine}
+                        onChange={(e) => setLocalSearchOverride(e.target.value as SearchEngineId)}
+                        className={`w-full px-2.5 py-1.5 rounded-md border text-[11px] ${chromeInputBg}`}
+                      >
+                        {Object.values(SEARCH_ENGINES).map((eng) => (
+                          <option key={eng.id} value={eng.id} className="text-black">
+                            {eng.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-semibold opacity-75">Text Zoom</span>
+                        <span className="font-mono tabular-nums">{activeFontScale}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={85}
+                        max={125}
+                        step={5}
+                        value={activeFontScale}
+                        onChange={(e) => setLocalFontOverride(Number(e.target.value))}
+                        className="w-full"
+                      />
+                    </div>
+                  </>
+                )}
+
+                {settingsTab === 'modules' && (
+                  <div className="space-y-2.5">
+                    {/* Storage Savings Summary */}
+                    <div
+                      className={`p-2.5 border border-current/15 flex items-center justify-between gap-2 ${
+                        isAuroraUi ? 'rounded-xl bg-current/5' : 'rounded-lg'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-semibold flex items-center gap-1.5">
+                          <HardDrive className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>
+                            {metrics.enabledCount}/{BROWSER_MODULES.length} Installed · {storageSummary.installedModulesKb.toFixed(1)} KB
+                          </span>
+                        </div>
+                        <div className="text-[10px] font-mono opacity-65 mt-0.5">
+                          Uninstalled modules stay online ({storageSummary.savedKb.toFixed(1)} KB saved)
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void fetchOnlineManifest()}
+                        aria-label="Refresh online module registry"
+                        className="p-1.5 rounded-md border border-current/15 opacity-75 hover:opacity-100 cursor-pointer shrink-0"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${isLoadingCatalog ? 'animate-spin' : ''}`}
+                          aria-hidden="true"
+                        />
+                      </button>
+                    </div>
+
+                    <input
+                      type="text"
+                      value={moduleSearch}
+                      onChange={(e) => setModuleSearch(e.target.value)}
+                      placeholder="Search 60 online & installed modules..."
+                      className={`w-full px-2.5 py-1.5 border text-[11px] ${
+                        isAuroraUi ? 'rounded-xl' : 'rounded-md'
+                      } ${chromeInputBg}`}
+                    />
+
+                    <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pb-0.5">
+                      {(
+                        [
+                          { id: 'all', label: 'All (60)' },
+                          { id: 'installed', label: 'Installed' },
+                          { id: 'available', label: 'Online' },
+                          { id: 'performance', label: 'Perf' },
+                          { id: 'interface', label: 'UI' },
+                          { id: 'customization', label: 'Visual' },
+                          { id: 'tools', label: 'Tools' },
+                        ] as const
+                      ).map((flt) => {
+                        const sel = moduleFilter === flt.id;
+                        return (
+                          <button
+                            key={flt.id}
+                            type="button"
+                            onClick={() => setModuleFilter(flt.id)}
+                            style={sel ? { backgroundColor: effectiveAccent, color: '#FFFFFF' } : undefined}
+                            className={`px-2 py-0.5 text-[10px] font-medium whitespace-nowrap border cursor-pointer ${
+                              isAuroraUi ? 'rounded-lg' : 'rounded'
+                            } ${sel ? 'border-transparent' : 'border-current/15 opacity-75'}`}
+                          >
+                            {flt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {isLoadingCatalog && !registryManifest ? (
+                      <div className="py-6 text-center text-[11px] opacity-70 flex items-center justify-center gap-1.5">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                        <span>Fetching online module registry...</span>
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {catalogError && (
+                          <p className="text-[10px] opacity-65">{catalogError}</p>
+                        )}
+                        {(registryManifest?.modules ?? buildRegistryManifest().modules)
+                          .filter((mod) => {
+                            const installed = Boolean(m[mod.id]);
+                            if (moduleFilter === 'installed' && !installed) return false;
+                            if (moduleFilter === 'available' && installed) return false;
+                            if (
+                              moduleFilter !== 'all' &&
+                              moduleFilter !== 'installed' &&
+                              moduleFilter !== 'available' &&
+                              mod.category !== moduleFilter
+                            ) {
+                              return false;
+                            }
+                            const q = moduleSearch.trim().toLowerCase();
+                            if (
+                              q &&
+                              !mod.name.toLowerCase().includes(q) &&
+                              !mod.desc.toLowerCase().includes(q)
+                            ) {
+                              return false;
+                            }
+                            return true;
+                          })
+                          .map((mod) => {
+                            const installed = Boolean(m[mod.id]);
+                            const curVer = moduleVersions[mod.id] ?? mod.version;
+                            const hasUpdate = installed && curVer !== mod.latestVersion;
+                            const isFetching = Boolean(fetchingIds[`mod:${mod.id}`]);
+                            return (
+                              <div
+                                key={mod.id}
+                                className={`p-2.5 border border-current/15 space-y-1.5 ${
+                                  isAuroraUi ? 'rounded-xl' : 'rounded-lg'
+                                }`}
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <div className="text-[11px] font-semibold truncate">{mod.name}</div>
+                                    <div className="text-[10px] opacity-65 line-clamp-2">{mod.desc}</div>
+                                    <div className="text-[9px] font-mono opacity-60 mt-0.5">
+                                      {mod.category} · {mod.sizeKb.toFixed(1)} KB ·{' '}
+                                      {installed ? `v${curVer}` : 'Online'}
+                                      {hasUpdate ? ` → v${mod.latestVersion}` : ''}
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={isFetching}
+                                    onClick={() => {
+                                      if (installed) {
+                                        handleUninstallModule(mod.id, mod.name);
+                                      } else {
+                                        void handleFetchAndInstallModule(mod.id, mod.name, false);
+                                      }
+                                    }}
+                                    style={
+                                      !installed
+                                        ? { backgroundColor: effectiveAccent, color: '#FFFFFF' }
+                                        : undefined
+                                    }
+                                    className={`px-2 py-1 text-[10px] font-semibold shrink-0 inline-flex items-center gap-1 cursor-pointer disabled:opacity-60 ${
+                                      isAuroraUi ? 'rounded-lg' : 'rounded'
+                                    } ${
+                                      installed ? 'border border-[#DC2626]/40 text-[#DC2626]' : ''
+                                    }`}
+                                  >
+                                    {isFetching ? (
+                                      <>
+                                        <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                                        <span>Fetching</span>
+                                      </>
+                                    ) : installed ? (
+                                      <span>Uninstall</span>
+                                    ) : (
+                                      <>
+                                        <CloudDownload className="w-3 h-3" aria-hidden="true" />
+                                        <span>Install</span>
+                                      </>
+                                    )}
+                                  </button>
+                                </div>
+                                {hasUpdate && (
+                                  <button
+                                    type="button"
+                                    disabled={isFetching}
+                                    onClick={() =>
+                                      void handleFetchAndInstallModule(mod.id, mod.name, true)
+                                    }
+                                    style={{ backgroundColor: effectiveAccent }}
+                                    className={`w-full py-1 text-[10px] font-semibold text-white cursor-pointer disabled:opacity-60 ${
+                                      isAuroraUi ? 'rounded-lg' : 'rounded'
+                                    }`}
+                                  >
+                                    Fetch Update v{mod.latestVersion}
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {settingsTab === 'store' && (
+                  <>
+                    {!m['extension-engine'] ? (
+                      <div className="p-3 rounded-xl border border-dashed border-current/20 text-[11px] opacity-75 space-y-2">
+                        <p>
+                          Install the <strong>Extension Store &amp; Runtime</strong> module from the{' '}
+                          <strong>Modules</strong> tab to fetch and run extensions on demand.
+                        </p>
+                        {onToggleModule && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleFetchAndInstallModule(
+                                'extension-engine',
+                                'Extension Store & Runtime',
+                                false
+                              )
+                            }
+                            style={{ backgroundColor: effectiveAccent }}
+                            className="px-2.5 py-1.5 rounded-lg text-[10px] font-semibold text-white cursor-pointer"
+                          >
+                            Fetch &amp; Install Extension Store
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="text-[11px] font-semibold flex items-center gap-1.5">
+                            <Store className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Online Extension Store</span>
+                          </div>
+                          <span className="text-[10px] font-mono opacity-65">
+                            {installedExtensions.length} installed · {storageSummary.installedExtensionsKb.toFixed(1)} KB
+                          </span>
+                        </div>
+
+                        <input
+                          type="text"
+                          value={storeSearch}
+                          onChange={(e) => setStoreSearch(e.target.value)}
+                          placeholder="Search online Extension Store..."
+                          className={`w-full px-2.5 py-1.5 border text-[11px] ${
+                            isAuroraUi ? 'rounded-xl' : 'rounded-md'
+                          } ${chromeInputBg}`}
+                        />
+
+                        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+                          {EXTENSION_CATEGORIES.map((cat) => {
+                            const sel = storeCategory === cat.id;
+                            return (
+                              <button
+                                key={cat.id}
+                                type="button"
+                                onClick={() => setStoreCategory(cat.id)}
+                                style={sel ? { backgroundColor: effectiveAccent, color: '#FFFFFF' } : undefined}
+                                className={`px-2 py-0.5 text-[10px] font-medium whitespace-nowrap border cursor-pointer ${
+                                  isAuroraUi ? 'rounded-lg' : 'rounded'
+                                } ${sel ? 'border-transparent' : 'border-current/15 opacity-75'}`}
+                              >
+                                {cat.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {/* Installed Extensions (stored locally) */}
+                        <div className="space-y-1.5">
+                          <div className="text-[11px] font-semibold opacity-75 flex items-center gap-1.5">
+                            <Puzzle className="w-3 h-3" aria-hidden="true" />
+                            <span>Installed on Device ({installedExtensions.length})</span>
+                          </div>
+                          {installedExtensions.length === 0 ? (
+                            <p className="text-[10px] opacity-65">
+                              0 extensions stored locally. Tap Get below to fetch extensions online only when you want them.
+                            </p>
+                          ) : (
+                            installedExtensions
+                              .filter((e) => {
+                                if (storeCategory !== 'all' && e.category !== storeCategory) return false;
+                                const q = storeSearch.trim().toLowerCase();
+                                return (
+                                  !q ||
+                                  e.name.toLowerCase().includes(q) ||
+                                  e.description.toLowerCase().includes(q)
+                                );
+                              })
+                              .map((ext) => {
+                                const hasUpdate = ext.version !== ext.latestVersion;
+                                const isFetching = Boolean(fetchingIds[`ext:${ext.id}`]);
+                                return (
+                                  <div
+                                    key={ext.id}
+                                    className={`p-2.5 border border-current/15 space-y-1.5 ${
+                                      isAuroraUi ? 'rounded-xl' : 'rounded-lg'
+                                    }`}
+                                  >
+                                    <div className="flex items-start justify-between gap-2">
+                                      <div className="min-w-0">
+                                        <div className="text-[11px] font-semibold truncate">{ext.name}</div>
+                                        <div className="text-[10px] font-mono opacity-65">
+                                          v{ext.version} · {ext.author}
+                                          {hasUpdate ? ` → v${ext.latestVersion}` : ''}
+                                        </div>
+                                      </div>
+                                      <div className="flex items-center gap-1 shrink-0">
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setInstalledExtensions((prev) =>
+                                              prev.map((x) =>
+                                                x.id === ext.id ? { ...x, enabled: !x.enabled } : x
+                                              )
+                                            )
+                                          }
+                                          style={
+                                            ext.enabled
+                                              ? { backgroundColor: effectiveAccent, color: '#FFFFFF' }
+                                              : undefined
+                                          }
+                                          className="px-2 py-0.5 rounded border border-current/20 text-[10px] font-semibold cursor-pointer"
+                                        >
+                                          {ext.enabled ? 'ON' : 'OFF'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setInstalledExtensions((prev) =>
+                                              prev.filter((x) => x.id !== ext.id)
+                                            );
+                                            showToast(`Deleted ${ext.name} from storage`);
+                                          }}
+                                          aria-label={`Remove ${ext.name}`}
+                                          className="p-1 text-[#DC2626] cursor-pointer"
+                                        >
+                                          <Trash2 className="w-3 h-3" aria-hidden="true" />
+                                        </button>
+                                      </div>
+                                    </div>
+                                    {hasUpdate && (
+                                      <button
+                                        type="button"
+                                        disabled={isFetching}
+                                        onClick={() =>
+                                          void handleFetchAndInstallExtension(ext.id, ext.name, true)
+                                        }
+                                        style={{ backgroundColor: effectiveAccent }}
+                                        className="w-full py-1 rounded text-[10px] font-semibold text-white cursor-pointer"
+                                      >
+                                        Fetch Update v{ext.latestVersion}
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })
+                          )}
+                        </div>
+
+                        {/* Online Store Catalog (fetched on demand) */}
+                        <div className="space-y-1.5 pt-1">
+                          <div className="text-[11px] font-semibold opacity-75">
+                            Online Store Catalog (Fetch on Demand)
+                          </div>
+                          {isLoadingCatalog && !registryManifest ? (
+                            <div className="py-4 text-center text-[11px] opacity-70 flex items-center justify-center gap-1.5">
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                              <span>Fetching online Extension Store...</span>
+                            </div>
+                          ) : (
+                            (registryManifest?.extensions ?? buildRegistryManifest().extensions)
+                              .filter((e) => {
+                                if (installedExtensions.some((inst) => inst.id === e.id)) return false;
+                                if (storeCategory !== 'all' && e.category !== storeCategory) return false;
+                                const q = storeSearch.trim().toLowerCase();
+                                return (
+                                  !q ||
+                                  e.name.toLowerCase().includes(q) ||
+                                  e.description.toLowerCase().includes(q)
+                                );
+                              })
+                              .map((ext) => {
+                                const isFetching = Boolean(fetchingIds[`ext:${ext.id}`]);
+                                return (
+                                  <div
+                                    key={ext.id}
+                                    className={`p-2.5 border border-current/15 flex items-start justify-between gap-2 ${
+                                      isAuroraUi ? 'rounded-xl' : 'rounded-lg'
+                                    }`}
+                                  >
+                                    <div className="min-w-0">
+                                      <div className="text-[11px] font-semibold truncate">{ext.name}</div>
+                                      <div className="text-[10px] opacity-65 line-clamp-2">
+                                        {ext.description}
+                                      </div>
+                                      <div className="text-[9px] font-mono opacity-60 mt-0.5 flex items-center gap-1">
+                                        <Star className="w-2.5 h-2.5 inline text-amber-400" aria-hidden="true" />
+                                        <span>
+                                          {ext.rating} · {ext.author} · {ext.sizeKb.toFixed(1)} KB
+                                        </span>
+                                      </div>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      disabled={isFetching}
+                                      onClick={() =>
+                                        void handleFetchAndInstallExtension(ext.id, ext.name, false)
+                                      }
+                                      style={{ backgroundColor: effectiveAccent }}
+                                      className={`px-2.5 py-1 text-[10px] font-semibold text-white shrink-0 inline-flex items-center gap-1 cursor-pointer disabled:opacity-60 ${
+                                        isAuroraUi ? 'rounded-lg' : 'rounded'
+                                      }`}
+                                    >
+                                      {isFetching ? (
+                                        <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                                      ) : (
+                                        <CloudDownload className="w-3 h-3" aria-hidden="true" />
+                                      )}
+                                      <span>{isFetching ? 'Fetching' : 'Get'}</span>
+                                    </button>
+                                  </div>
+                                );
+                              })
+                          )}
+                        </div>
+
+                        {/* Install Custom Userscript Extension */}
+                        <div className="pt-2 border-t border-current/10 space-y-1.5">
+                          <div className="text-[11px] font-semibold opacity-75">
+                            Install Custom JS Extension
+                          </div>
+                          <input
+                            type="text"
+                            value={customExtName}
+                            onChange={(e) => setCustomExtName(e.target.value)}
+                            placeholder="Extension name (e.g. Auto Scroll)"
+                            className={`w-full px-2 py-1.5 rounded border text-[11px] ${chromeInputBg}`}
+                          />
+                          <textarea
+                            rows={2}
+                            value={customExtCode}
+                            onChange={(e) => setCustomExtCode(e.target.value)}
+                            placeholder="JavaScript code to run on pages..."
+                            className={`w-full px-2 py-1.5 rounded border text-[10px] font-mono ${chromeInputBg}`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const name = customExtName.trim();
+                              const script = customExtCode.trim();
+                              if (!name || !script) return;
+                              setInstalledExtensions((prev) => [
+                                {
+                                  id: `custom-${Date.now()}`,
+                                  name,
+                                  category: 'utility',
+                                  author: 'Custom',
+                                  rating: '5.0',
+                                  description: 'Custom user extension',
+                                  version: '1.0.0',
+                                  latestVersion: '1.0.0',
+                                  installed: true,
+                                  enabled: true,
+                                  builtIn: false,
+                                  script,
+                                },
+                                ...prev,
+                              ]);
+                              setCustomExtName('');
+                              setCustomExtCode('');
+                              showToast(`Installed custom extension: ${name}`);
+                            }}
+                            style={{ backgroundColor: effectiveAccent }}
+                            className={`w-full py-1.5 text-[11px] font-semibold text-white cursor-pointer ${
+                              isAuroraUi ? 'rounded-xl' : 'rounded'
+                            }`}
+                          >
+                            + Install Custom Extension
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {settingsTab === 'updates' && (() => {
+                  const outdatedModules = BROWSER_MODULES.filter(
+                    (mod) => m[mod.id] && (moduleVersions[mod.id] ?? mod.version) !== mod.latestVersion
+                  );
+                  const outdatedExts = installedExtensions.filter(
+                    (e) => e.installed && e.version !== e.latestVersion
+                  );
+                  const totalOutdated = outdatedModules.length + outdatedExts.length;
+                  const rel = availableRelease ?? BROWSER_RELEASE_UPDATE;
+                  return (
+                    <div className="space-y-3">
+                      {/* Browser UI Update Rollout Card */}
+                      {hasBrowserUpdate ? (
+                        <div
+                          style={{ borderColor: `${effectiveAccent}80` }}
+                          className={`p-3 border space-y-2 ${
+                            isAuroraUi ? 'rounded-2xl' : 'rounded-xl'
+                          } bg-current/5`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <div className="text-[11px] font-bold">
+                                Browser Update Ready · v{rel.latestVersion}
+                              </div>
+                              <div className="text-[10px] font-mono opacity-70">
+                                {rel.releaseName} · {rel.sizeKb} KB online bundle
+                              </div>
+                            </div>
+                            <Sparkles
+                              className="w-4 h-4 shrink-0"
+                              style={{ color: effectiveAccent }}
+                              aria-hidden="true"
+                            />
+                          </div>
+                          <ul className="space-y-1 text-[10px] opacity-80 list-disc pl-4">
+                            {rel.highlights.map((item) => (
+                              <li key={item}>{item}</li>
+                            ))}
+                          </ul>
+                          <button
+                            type="button"
+                            disabled={isUpdatingBrowser}
+                            onClick={() => void handleApplyBrowserUpdate()}
+                            style={{ backgroundColor: effectiveAccent }}
+                            className="w-full py-2 rounded-lg text-[11px] font-semibold text-white flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                          >
+                            {isUpdatingBrowser ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                                <span>Downloading v{rel.latestVersion}...</span>
+                              </>
+                            ) : (
+                              <>
+                                <CloudDownload className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span>Download &amp; Apply Update v{rel.latestVersion}</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="p-3 rounded-xl border border-current/15 space-y-1.5">
+                          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#16A34A]">
+                            <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>
+                              {config.appName} v{browserVersion} ({rel.releaseName}) Installed
+                            </span>
+                          </div>
+                          <div className="text-[10px] font-mono opacity-65">
+                            {metrics.enabledCount}/{BROWSER_MODULES.length} modules · {installedExtensions.length} extensions · {storageSummary.savedKb.toFixed(1)} KB saved
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBrowserVersion('2.0.0');
+                              try {
+                                window.localStorage.setItem(BROWSER_UI_VERSION_KEY, '2.0.0');
+                              } catch {
+                                // ignore
+                              }
+                              showToast('Reverted UI to v2.0.0 baseline');
+                            }}
+                            className="text-[10px] opacity-65 underline cursor-pointer pt-0.5"
+                          >
+                            Switch back to v2.0.0 classic UI
+                          </button>
+                        </div>
+                      )}
+
+                      <div className="p-2.5 rounded-xl border border-current/15 space-y-1">
+                        <div className="text-[10px] font-mono opacity-75">
+                          {updateCheckStatus ??
+                            'Online registry synced. Modules & extensions download only when installed.'}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await fetchOnlineManifest();
+                          setUpdateCheckStatus(
+                            totalOutdated > 0 || hasBrowserUpdate
+                              ? `${hasBrowserUpdate ? '1 browser update, ' : ''}${outdatedModules.length} module update(s) & ${outdatedExts.length} extension update(s) ready.`
+                              : `Browser v${browserVersion}, installed modules, and extensions are up to date.`
+                          );
+                        }}
+                        className="w-full py-2 rounded-lg border border-current/20 text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${isLoadingCatalog ? 'animate-spin' : ''}`}
+                          aria-hidden="true"
+                        />
+                        <span>Check Online Registry for Updates</span>
+                      </button>
+
+                      {totalOutdated > 0 && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            for (const mod of outdatedModules) {
+                              await handleFetchAndInstallModule(mod.id, mod.name, true);
+                            }
+                            for (const ext of outdatedExts) {
+                              await handleFetchAndInstallExtension(ext.id, ext.name, true);
+                            }
+                            setUpdateCheckStatus(
+                              `Fetched & updated ${outdatedModules.length} modules & ${outdatedExts.length} extensions.`
+                            );
+                          }}
+                          style={{ backgroundColor: effectiveAccent }}
+                          className="w-full py-2 rounded-lg text-[11px] font-semibold text-white cursor-pointer"
+                        >
+                          Fetch &amp; Update All Modules/Exts ({totalOutdated})
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Bottom Omnibox (when bottom-omnibox is ON) */}
+        {isBottomOmnibox && omniboxBlock}
+
+        {/* Edge Swipe Gesture Bar Module */}
+        {m['gesture-bar'] && (
+          <div
+            data-testid="preview-gesture-bar"
+            className={`px-4 py-1.5 border-t flex items-center justify-between text-[10px] font-mono ${chromeBg}`}
+          >
+            <button
+              type="button"
+              onClick={handleGoBack}
+              disabled={activeTab.historyIndex <= 0}
+              className="inline-flex items-center gap-1 opacity-75 hover:opacity-100 disabled:opacity-30 cursor-pointer"
+            >
+              <ArrowLeft className="w-3 h-3" aria-hidden="true" />
+              <span>Swipe Back</span>
+            </button>
+            <span className="w-16 h-1 rounded-full bg-current/30" aria-hidden="true" />
+            <button
+              type="button"
+              onClick={handleGoForward}
+              disabled={activeTab.historyIndex >= activeTab.history.length - 1}
+              className="inline-flex items-center gap-1 opacity-75 hover:opacity-100 disabled:opacity-30 cursor-pointer"
+            >
+              <span>Forward</span>
+              <ArrowRight className="w-3 h-3" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  if (isFullscreen) {
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Fullscreen interactive Modula Browser preview"
+        className="fixed inset-0 z-50 bg-[#0F172A]/85 backdrop-blur-xs flex flex-col items-center justify-center p-4"
+      >
+        <div className="w-full max-w-[460px] flex items-center justify-between mb-3 text-white">
+          <span className="text-sm font-semibold">Live Browser Test Mode</span>
+          <button
+            type="button"
+            onClick={onToggleFullscreen}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white/10 hover:bg-white/20 rounded-lg transition-colors cursor-pointer"
+          >
+            <Minimize2 className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Exit Fullscreen</span>
+          </button>
+        </div>
+        {deviceShell}
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col items-center">
+      <div className="w-full max-w-[388px] flex items-center justify-between mb-3">
+        <div>
+          <h2 className="text-sm font-semibold text-[#0F172A]">Live Android Preview</h2>
+          <p className="text-xs text-[#64748B]">
+            Interactive Chromium shell reflecting active modules
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onToggleFullscreen}
+          aria-label="Expand browser preview fullscreen"
+          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] text-xs font-medium text-[#475569] hover:text-[#0F172A] bg-white border border-[#E4E7EC] rounded-lg transition-colors cursor-pointer"
+        >
+          <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
+          <span>Expand</span>
+        </button>
+      </div>
+      {deviceShell}
+    </div>
+  );
+}

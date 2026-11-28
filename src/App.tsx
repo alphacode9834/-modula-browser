@@ -1,0 +1,575 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Code2, Gauge, Layers, Sliders, Smartphone } from 'lucide-react';
+import { ApkCodePanel, type HostBuilderStatus } from './components/ApkCodePanel';
+import { BenchmarkPanel } from './components/BenchmarkPanel';
+import { CustomizePanel } from './components/CustomizePanel';
+import { ExportPhoneModal, type ExportModalPhase } from './components/ExportPhoneModal';
+import { LiveBrowserPreview } from './components/LiveBrowserPreview';
+import { ModulesPanel } from './components/ModulesPanel';
+import { PerformanceStrip } from './components/PerformanceStrip';
+import { TopBar } from './components/TopBar';
+import { DEFAULT_BROWSER_CONFIG, createEnabledMap } from './data/modules';
+import type { BrowserConfig, ModuleId, PresetId, StudioView } from './types/browser';
+import { generateAndroidProjectFiles } from './utils/apkGenerator';
+import {
+  applyPreset,
+  calculateMetrics,
+  detectActivePreset,
+  validateConfig,
+} from './utils/browserEngine';
+import { createZipBlob } from './utils/zipBuilder';
+import { isValidCloudBuilderUrl } from './utils/cloudBuilderKit';
+
+const STORAGE_KEY = 'modula_browser_studio_config_v1';
+const CLOUD_URL_STORAGE_KEY = 'modula_cloud_builder_url_v1';
+
+function loadInitialCloudBuilderUrl(): string {
+  try {
+    const meta = document
+      .querySelector('meta[name="modula-cloud-builder-url"]')
+      ?.getAttribute('content')
+      ?.trim();
+    if (meta && isValidCloudBuilderUrl(meta)) {
+      return meta.replace(/\/+$/, '');
+    }
+    const saved = window.localStorage.getItem(CLOUD_URL_STORAGE_KEY)?.trim();
+    if (saved && isValidCloudBuilderUrl(saved)) {
+      return saved.replace(/\/+$/, '');
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return '';
+}
+
+function loadIsPublicMode(): boolean {
+  try {
+    const meta = document
+      .querySelector('meta[name="modula-public-mode"]')
+      ?.getAttribute('content')
+      ?.trim()
+      .toLowerCase();
+    return meta === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function loadSavedConfig(): BrowserConfig {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return DEFAULT_BROWSER_CONFIG;
+    const parsed = JSON.parse(raw) as Partial<BrowserConfig>;
+    return {
+      ...DEFAULT_BROWSER_CONFIG,
+      ...parsed,
+      enabledModules: {
+        ...DEFAULT_BROWSER_CONFIG.enabledModules,
+        ...(parsed.enabledModules ?? {}),
+      },
+      shortcuts:
+        Array.isArray(parsed.shortcuts) && parsed.shortcuts.length > 0
+          ? parsed.shortcuts
+          : DEFAULT_BROWSER_CONFIG.shortcuts,
+    };
+  } catch {
+    return DEFAULT_BROWSER_CONFIG;
+  }
+}
+
+export default function App() {
+  const [config, setConfig] = useState<BrowserConfig>(loadSavedConfig);
+  const [activeView, setActiveView] = useState<StudioView>('modules');
+  const [mobilePane, setMobilePane] = useState<'studio' | 'preview'>('studio');
+  const [isFullscreenPreview, setIsFullscreenPreview] = useState(false);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [builderStatus, setBuilderStatus] = useState<HostBuilderStatus | null>(null);
+  const [isBuildingApk, setIsBuildingApk] = useState(false);
+  const [buildError, setBuildError] = useState<string | null>(null);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportModalPhase, setExportModalPhase] = useState<ExportModalPhase>('guide');
+  const [lastBuildMs, setLastBuildMs] = useState<number | null>(null);
+  const [buildStatusText, setBuildStatusText] = useState<string | null>(null);
+  const [cloudBuilderUrl, setCloudBuilderUrl] = useState<string>(loadInitialCloudBuilderUrl);
+  const isPublicMode = useMemo(() => loadIsPublicMode(), []);
+
+  const handleUpdateCloudBuilderUrl = (nextUrl: string) => {
+    const cleaned = nextUrl.trim().replace(/\/+$/, '');
+    setCloudBuilderUrl(cleaned);
+    try {
+      if (cleaned) {
+        window.localStorage.setItem(CLOUD_URL_STORAGE_KEY, cleaned);
+      } else {
+        window.localStorage.removeItem(CLOUD_URL_STORAGE_KEY);
+      }
+    } catch {
+      // Storage unavailable
+    }
+  };
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+    } catch {
+      // Storage quota or private mode
+    }
+  }, [config]);
+
+  const isStandaloneHtml =
+    typeof window !== 'undefined' && window.location.protocol === 'file:';
+
+  useEffect(() => {
+    if (isStandaloneHtml) return;
+    let active = true;
+    fetch('/api/builder-status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: HostBuilderStatus | null) => {
+        if (active && data) {
+          setBuilderStatus(data);
+        }
+      })
+      .catch(() => {
+        // Running as standalone HTML or static preview
+      });
+    return () => {
+      active = false;
+    };
+  }, [isStandaloneHtml]);
+
+  const metrics = useMemo(
+    () => calculateMetrics(config.enabledModules),
+    [config.enabledModules]
+  );
+
+  const activePreset = useMemo(
+    () => detectActivePreset(config.enabledModules),
+    [config.enabledModules]
+  );
+
+  const validation = useMemo(() => validateConfig(config), [config]);
+
+  const apkFilename = useMemo(() => {
+    const slug = (config.appName.trim() || 'modula')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    return `${slug || 'modula'}.apk`;
+  }, [config.appName]);
+
+  const zipFilename = useMemo(
+    () => `${apkFilename.replace(/\.apk$/, '')}-android-apk-project.zip`,
+    [apkFilename]
+  );
+
+  const handleToggleModule = (id: ModuleId) => {
+    setConfig((prev) => ({
+      ...prev,
+      enabledModules: {
+        ...prev.enabledModules,
+        [id]: !prev.enabledModules[id],
+      },
+    }));
+  };
+
+  const handleEnableModule = (id: ModuleId) => {
+    setConfig((prev) => ({
+      ...prev,
+      enabledModules: {
+        ...prev.enabledModules,
+        [id]: true,
+      },
+    }));
+  };
+
+  const handleDisableModule = (id: ModuleId) => {
+    setConfig((prev) => ({
+      ...prev,
+      enabledModules: {
+        ...prev.enabledModules,
+        [id]: false,
+      },
+    }));
+  };
+
+  const handleApplyPreset = (presetId: PresetId) => {
+    setConfig((prev) => applyPreset(prev, presetId));
+  };
+
+  const handleDisableAllOptional = () => {
+    setConfig((prev) => ({
+      ...prev,
+      enabledModules: createEnabledMap([]),
+    }));
+  };
+
+  const handleUpdateConfig = (patch: Partial<BrowserConfig>) => {
+    setConfig((prev) => ({ ...prev, ...patch }));
+  };
+
+  const handleExportZipFallback = () => {
+    if (!validation.valid) {
+      setActiveView('customize');
+      setMobilePane('studio');
+      setExportNotice('Fix the app name or Android package ID before exporting.');
+      window.setTimeout(() => setExportNotice(null), 3500);
+      return;
+    }
+
+    const files = generateAndroidProjectFiles(config);
+    const blob = createZipBlob(files);
+
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = zipFilename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+    setExportModalPhase('zip-ready');
+    setExportModalOpen(true);
+    setExportNotice(`Downloaded ${zipFilename} (${metrics.enabledCount} active modules).`);
+    window.setTimeout(() => setExportNotice(null), 4500);
+  };
+
+  const handleBuildApkViaCloud = async (workerBaseUrl: string) => {
+    const startedAt = Date.now();
+    setBuildError(null);
+    setLastBuildMs(null);
+    setIsBuildingApk(true);
+    setBuildStatusText('Starting free cloud Android build on GitHub Actions...');
+    setExportModalPhase('compiling');
+    setExportModalOpen(true);
+
+    try {
+      const startRes = await fetch(`${workerBaseUrl}/build`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(config),
+      });
+
+      const startData = (await startRes.json().catch(() => ({}))) as {
+        buildId?: string;
+        error?: string;
+      };
+      if (!startRes.ok || !startData.buildId) {
+        throw new Error(startData.error || `Cloud builder returned HTTP ${startRes.status}`);
+      }
+
+      const buildId = startData.buildId;
+      const deadline = Date.now() + 6 * 60 * 1000;
+
+      while (Date.now() < deadline) {
+        const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+        const statusRes = await fetch(`${workerBaseUrl}/status/${buildId}`);
+        const statusData = (await statusRes.json().catch(() => ({}))) as {
+          status?: string;
+          downloadReady?: boolean;
+          apkName?: string;
+          error?: string;
+        };
+
+        if (statusData.status === 'failed') {
+          throw new Error(statusData.error || 'Cloud APK build failed on GitHub Actions.');
+        }
+
+        if (statusData.downloadReady) {
+          setBuildStatusText(`Downloading signed ${apkFilename}...`);
+          const dlRes = await fetch(`${workerBaseUrl}/download/${buildId}`);
+          if (!dlRes.ok) {
+            throw new Error('Failed to download compiled APK from cloud builder.');
+          }
+          const blob = await dlRes.blob();
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = apkFilename;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+          setLastBuildMs(Date.now() - startedAt);
+          setBuildStatusText(null);
+          setExportModalPhase('apk-ready');
+          setExportModalOpen(true);
+          return;
+        }
+
+        if (statusData.status === 'in_progress') {
+          setBuildStatusText(`Compiling & signing ${apkFilename} with Gradle + R8 (${elapsedSec}s)...`);
+        } else if (statusData.status === 'finalizing') {
+          setBuildStatusText(`Publishing signed ${apkFilename} (${elapsedSec}s)...`);
+        } else {
+          setBuildStatusText(`Queued on GitHub Actions (${elapsedSec}s)...`);
+        }
+
+        await new Promise((r) => window.setTimeout(r, 4000));
+      }
+
+      throw new Error('Cloud APK build timed out after 6 minutes. Check your GitHub Actions tab.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Cloud APK build failed.';
+      setBuildError(msg);
+      setBuildStatusText(null);
+      setExportModalPhase('error');
+      setExportModalOpen(true);
+    } finally {
+      setIsBuildingApk(false);
+    }
+  };
+
+  const handleBuildApkOnServer = async () => {
+    if (!validation.valid) {
+      setActiveView('customize');
+      setMobilePane('studio');
+      setExportNotice('Fix the app name or Android package ID before exporting.');
+      window.setTimeout(() => setExportNotice(null), 3500);
+      return;
+    }
+
+    // 1. If local Ubuntu server has Android SDK ready, compile directly on host
+    if (!isStandaloneHtml && builderStatus?.canBuildApk) {
+      setBuildError(null);
+      setLastBuildMs(null);
+      setIsBuildingApk(true);
+      setBuildStatusText(`Compiling ${apkFilename} on Ubuntu server...`);
+      setExportModalPhase('compiling');
+      setExportModalOpen(true);
+
+      try {
+        const response = await fetch('/api/build-apk', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(config),
+        });
+
+        if (!response.ok) {
+          const errPayload = (await response.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          const msg = errPayload.error || 'APK compilation failed on the build server.';
+          setBuildError(msg);
+          setBuildStatusText(null);
+          setExportModalPhase('error');
+          setExportModalOpen(true);
+          return;
+        }
+
+        const blob = await response.blob();
+        const buildMsHeader = response.headers.get('X-Modula-Build-Ms');
+        const parsedMs = buildMsHeader ? Number(buildMsHeader) : null;
+        setLastBuildMs(parsedMs && Number.isFinite(parsedMs) ? parsedMs : null);
+
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = apkFilename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+        setBuildStatusText(null);
+        setExportModalPhase('apk-ready');
+        setExportModalOpen(true);
+      } catch {
+        handleExportZipFallback();
+      } finally {
+        setIsBuildingApk(false);
+      }
+      return;
+    }
+
+    // 2. If user connected a free Cloudflare + GitHub Actions Cloud Builder, build real signed .apk automatically!
+    if (isValidCloudBuilderUrl(cloudBuilderUrl)) {
+      await handleBuildApkViaCloud(cloudBuilderUrl);
+      return;
+    }
+
+    // 3. Otherwise export the complete APK project ZIP and open the phone instructions popup
+    handleExportZipFallback();
+  };
+
+  return (
+    <div id="top" className="min-h-screen bg-[#F7F8FA] text-[#0F172A] flex flex-col">
+      <TopBar
+        activeView={activeView}
+        onSelectView={(view) => {
+          setActiveView(view);
+          setMobilePane('studio');
+        }}
+        onExportApk={handleBuildApkOnServer}
+        isBuildingApk={isBuildingApk}
+        apkFilename={apkFilename}
+      />
+
+      {/* Export Status Notification */}
+      {exportNotice && (
+        <div
+          role="status"
+          className="bg-[#0F172A] text-white text-xs py-2.5 px-4 text-center"
+        >
+          {exportNotice}
+        </div>
+      )}
+
+      {/* Main Desktop 2-Column Workbench */}
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 pt-5 pb-24 lg:pb-12">
+        {/* Studio Page Heading */}
+        <div className="mb-4">
+          <h1 className="font-display text-2xl sm:text-[28px] font-bold tracking-tight text-[#0F172A] [text-wrap:balance]">
+            Build your modular Chromium browser
+          </h1>
+          <p className="text-sm text-[#475569] mt-1 max-w-2xl">
+            Toggle individual browser modules to balance maximum customizability against bare-metal speed, preview changes live, and build your signed{' '}
+            <code className="font-mono text-[#0F172A]">{apkFilename}</code>
+            {isPublicMode ? ' for Android.' : ' directly on your server or cloud builder.'}
+          </p>
+        </div>
+
+        {/* Full-Width Live Performance Metrics Strip */}
+        <div className="mb-5">
+          <PerformanceStrip metrics={metrics} />
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Left Workspace Column */}
+          <div
+            className={`lg:col-span-7 xl:col-span-8 ${
+              mobilePane === 'preview' ? 'hidden lg:block' : 'block'
+            }`}
+          >
+            {activeView === 'modules' && (
+              <ModulesPanel
+                enabledModules={config.enabledModules}
+                activePreset={activePreset}
+                onToggleModule={handleToggleModule}
+                onApplyPreset={handleApplyPreset}
+                onDisableAllOptional={handleDisableAllOptional}
+              />
+            )}
+
+            {activeView === 'customize' && (
+              <CustomizePanel
+                config={config}
+                validationErrors={validation.errors}
+                onUpdateConfig={handleUpdateConfig}
+                onEnableModule={handleEnableModule}
+              />
+            )}
+
+            {activeView === 'benchmark' && (
+              <BenchmarkPanel
+                enabledModules={config.enabledModules}
+                metrics={metrics}
+                onDisableModule={handleDisableModule}
+              />
+            )}
+
+            {activeView === 'apk-code' && (
+              <ApkCodePanel
+                config={config}
+                metrics={metrics}
+                builderStatus={builderStatus}
+                isBuildingApk={isBuildingApk}
+                apkFilename={apkFilename}
+                buildError={buildError}
+                cloudBuilderUrl={cloudBuilderUrl}
+                isPublicMode={isPublicMode}
+                onUpdateCloudBuilderUrl={handleUpdateCloudBuilderUrl}
+                onBuildApkOnServer={handleBuildApkOnServer}
+                onExportZipFallback={handleExportZipFallback}
+                onOpenPhoneGuide={() => {
+                  setExportModalPhase('guide');
+                  setExportModalOpen(true);
+                }}
+              />
+            )}
+          </div>
+
+          {/* Right Sticky Live Browser Device Preview */}
+          <aside
+            aria-label="Live Android browser device preview"
+            className={`lg:col-span-5 xl:col-span-4 lg:sticky lg:top-20 ${
+              mobilePane === 'studio' ? 'hidden lg:block' : 'block'
+            }`}
+          >
+            <LiveBrowserPreview
+              config={config}
+              metrics={metrics}
+              isFullscreen={isFullscreenPreview}
+              cloudBuilderUrl={cloudBuilderUrl}
+              onToggleFullscreen={() => setIsFullscreenPreview((v) => !v)}
+              onToggleModule={handleToggleModule}
+            />
+          </aside>
+        </div>
+      </main>
+
+      {/* Mobile Bottom Navigation Bar (<= 15% viewport height, >= 44px touch hitboxes) */}
+      <nav
+        aria-label="Mobile workspace navigation"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-[#E4E7EC]"
+      >
+        <div className="grid grid-cols-5 h-15">
+          {(
+            [
+              { id: 'modules', label: 'Modules', icon: Layers },
+              { id: 'customize', label: 'Style', icon: Sliders },
+              { id: 'benchmark', label: 'Speed', icon: Gauge },
+              { id: 'apk-code', label: 'APK', icon: Code2 },
+            ] as Array<{ id: StudioView; label: string; icon: typeof Layers }>
+          ).map((item) => {
+            const Icon = item.icon;
+            const active = mobilePane === 'studio' && activeView === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setActiveView(item.id);
+                  setMobilePane('studio');
+                }}
+                className={`flex flex-col items-center justify-center min-h-[44px] text-[11px] font-medium cursor-pointer ${
+                  active ? 'text-[#2563EB]' : 'text-[#64748B]'
+                }`}
+              >
+                <Icon className="w-5 h-5" aria-hidden="true" />
+                <span className="mt-0.5">{item.label}</span>
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            onClick={() => setMobilePane('preview')}
+            className={`flex flex-col items-center justify-center min-h-[44px] text-[11px] font-medium cursor-pointer ${
+              mobilePane === 'preview' ? 'text-[#2563EB]' : 'text-[#64748B]'
+            }`}
+          >
+            <Smartphone className="w-5 h-5" aria-hidden="true" />
+            <span className="mt-0.5">Preview</span>
+          </button>
+        </div>
+      </nav>
+      <ExportPhoneModal
+        isOpen={exportModalOpen}
+        phase={exportModalPhase}
+        config={config}
+        metrics={metrics}
+        apkFilename={apkFilename}
+        zipFilename={zipFilename}
+        buildMs={lastBuildMs}
+        buildStatusText={buildStatusText}
+        errorMessage={buildError}
+        canBuildApkOnHost={Boolean(builderStatus?.canBuildApk) || isValidCloudBuilderUrl(cloudBuilderUrl)}
+        isStandaloneHtml={isStandaloneHtml}
+        onClose={() => setExportModalOpen(false)}
+        onRetryBuildApk={handleBuildApkOnServer}
+        onDownloadZip={handleExportZipFallback}
+      />
+    </div>
+  );
+}
