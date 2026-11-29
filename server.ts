@@ -30,7 +30,9 @@ import type { ExtensionCategory } from './src/types/browser.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const PORT = Number(process.env.PORT || 3000);
+const cliPortIdx = process.argv.indexOf('--port');
+const cliPort = cliPortIdx !== -1 ? Number(process.argv[cliPortIdx + 1]) : NaN;
+const PORT = Number(process.env.PORT || (Number.isFinite(cliPort) && cliPort > 0 ? cliPort : 3000));
 const IS_PROD = process.env.NODE_ENV === 'production';
 const LIVE_REGISTRY_PATH = path.resolve(__dirname, 'data', 'live-registry.json');
 
@@ -692,12 +694,18 @@ async function startServer() {
     res.redirect(302, '/admin.html');
   });
 
+  let viteServer: { close: () => Promise<void> } | null = null;
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
+        watch: process.env.DISABLE_HMR === 'true' ? null : undefined,
+      },
       appType: 'mpa',
     });
+    viteServer = vite;
     app.use(vite.middlewares);
     app.get('*', async (req, res, next) => {
       try {
@@ -720,14 +728,30 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    const status = detectUbuntuToolchain();
-    console.log(
-      `[Modula] Server running on http://0.0.0.0:${PORT} | Ubuntu APK Compiler: ${
-        status.canBuildApk ? 'READY' : 'Standby (missing: ' + status.missing.join(', ') + ')'
-      }`
-    );
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[Modula] Server running on http://0.0.0.0:${PORT}`);
+    setImmediate(() => {
+      try {
+        const status = detectUbuntuToolchain();
+        console.log(
+          `[Modula] Ubuntu APK Compiler: ${
+            status.canBuildApk ? 'READY' : 'Standby (missing: ' + status.missing.join(', ') + ')'
+          }`
+        );
+      } catch {
+        // Ignore toolchain probe errors on startup
+      }
+    });
   });
+
+  const shutdown = () => {
+    httpServer.close(() => {
+      void Promise.resolve(viteServer?.close()).finally(() => process.exit(0));
+    });
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
 
 startServer().catch((err) => {
