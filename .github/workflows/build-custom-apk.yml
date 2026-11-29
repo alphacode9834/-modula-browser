@@ -48,27 +48,44 @@ jobs:
         run: |
           node scripts/generate-project.mjs
 
-      - name: Prepare APK release signing keystore
+      - name: Restore persistent signing keystore cache (enables in-place Android updates)
+        uses: actions/cache@v4
+        with:
+          path: ~/.modula-signing
+          key: modula-signing-keystore-v1
+
+      - name: Prepare persistent APK signing keystore & monotonic versionCode
         env:
           KEYSTORE_B64: ${{ secrets.MODULA_KEYSTORE_BASE64 }}
           KEYSTORE_PASS: ${{ secrets.MODULA_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.MODULA_KEY_ALIAS }}
         run: |
+          mkdir -p "$HOME/.modula-signing"
+          VER_CODE=$(( $(date +%s) / 60 ))
+          echo "MODULA_VERSION_CODE=$VER_CODE" >> "$GITHUB_ENV"
           if [ -n "$KEYSTORE_B64" ]; then
             echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/modula-release.jks"
             echo "MODULA_KEYSTORE_PATH=$RUNNER_TEMP/modula-release.jks" >> "$GITHUB_ENV"
             echo "MODULA_KEYSTORE_PASSWORD=${KEYSTORE_PASS:-modula123}" >> "$GITHUB_ENV"
             echo "MODULA_KEY_ALIAS=${KEY_ALIAS:-modula}" >> "$GITHUB_ENV"
             echo "MODULA_KEY_PASSWORD=${KEYSTORE_PASS:-modula123}" >> "$GITHUB_ENV"
+          elif [ -f "$HOME/.modula-signing/modula-release.jks" ] && [ -f "$HOME/.modula-signing/.keystore-pass" ]; then
+            SAVED_PASS="$(cat "$HOME/.modula-signing/.keystore-pass")"
+            echo "MODULA_KEYSTORE_PATH=$HOME/.modula-signing/modula-release.jks" >> "$GITHUB_ENV"
+            echo "MODULA_KEYSTORE_PASSWORD=$SAVED_PASS" >> "$GITHUB_ENV"
+            echo "MODULA_KEY_ALIAS=modula" >> "$GITHUB_ENV"
+            echo "MODULA_KEY_PASSWORD=$SAVED_PASS" >> "$GITHUB_ENV"
           else
             RAND_PASS="$(openssl rand -hex 16)"
+            printf "%s" "$RAND_PASS" > "$HOME/.modula-signing/.keystore-pass"
+            chmod 600 "$HOME/.modula-signing/.keystore-pass"
             keytool -genkeypair -noprompt \
-              -keystore "$RUNNER_TEMP/modula-release.jks" \
+              -keystore "$HOME/.modula-signing/modula-release.jks" \
               -alias modula \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -storepass "$RAND_PASS" -keypass "$RAND_PASS" \
               -dname "CN=Modula Browser, OU=Mobile, O=Modula, C=US"
-            echo "MODULA_KEYSTORE_PATH=$RUNNER_TEMP/modula-release.jks" >> "$GITHUB_ENV"
+            echo "MODULA_KEYSTORE_PATH=$HOME/.modula-signing/modula-release.jks" >> "$GITHUB_ENV"
             echo "MODULA_KEYSTORE_PASSWORD=$RAND_PASS" >> "$GITHUB_ENV"
             echo "MODULA_KEY_ALIAS=modula" >> "$GITHUB_ENV"
             echo "MODULA_KEY_PASSWORD=$RAND_PASS" >> "$GITHUB_ENV"

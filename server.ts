@@ -264,6 +264,7 @@ function sanitizeReleaseInput(body: unknown): { ok: true; release: BrowserReleas
     typeof b.publishedAt === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(b.publishedAt.trim())
       ? b.publishedAt.trim()
       : new Date().toISOString().slice(0, 10);
+  const apkUrl = sanitizeSafeUrl(b.apkUrl);
 
   return {
     ok: true,
@@ -274,6 +275,7 @@ function sanitizeReleaseInput(body: unknown): { ok: true; release: BrowserReleas
       sizeKb: Number(sizeKb.toFixed(1)),
       publishedAt,
       highlights,
+      ...(apkUrl ? { apkUrl } : {}),
     },
   };
 }

@@ -15,7 +15,7 @@ function decodeBase64ToBytes(b64: string): Uint8Array {
 }
 
 export interface GeneratedProjectFile extends ZipFileEntry {
-  language: 'kotlin' | 'xml' | 'bash' | 'markdown' | 'proguard' | 'yaml';
+  language: 'kotlin' | 'xml' | 'bash' | 'markdown' | 'proguard' | 'yaml' | 'json' | 'javascript' | 'html';
   summary: string;
 }
 

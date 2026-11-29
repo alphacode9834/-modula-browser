@@ -1,0 +1,96 @@
+name: Build Modula Desktop (Windows 7+ & Linux Beta)
+
+run-name: "Modula Desktop [${{ inputs.target_platform }}-${{ inputs.target_arch }}] [${{ inputs.build_id }}]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: "Unique build ID"
+        required: true
+        type: string
+      config_b64:
+        description: "Base64-encoded Modula BrowserConfig JSON"
+        required: true
+        type: string
+      target_platform:
+        description: "Target OS: windows (7+ 64-bit) or linux (Beta)"
+        required: true
+        type: string
+      target_arch:
+        description: "Target CPU arch: amd64, arm64, or x86 (Linux 32-bit only)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    runs-on: ${{ inputs.target_platform == 'windows' && 'windows-latest' || 'ubuntu-latest' }}
+    steps:
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Generate modular Desktop Chromium project
+        shell: bash
+        env:
+          BUILD_ID: ${{ inputs.build_id }}
+          CONFIG_B64: ${{ inputs.config_b64 }}
+          TARGET_PLATFORM: ${{ inputs.target_platform }}
+          TARGET_ARCH: ${{ inputs.target_arch }}
+        run: |
+          npx --yes tsx scripts/generate-desktop.mjs
+
+      - name: Install Electron 22 (Win 7+ & Linux 32/64-bit LTS) & package build
+        shell: bash
+        working-directory: desktop-build
+        env:
+          TARGET_PLATFORM: ${{ inputs.target_platform }}
+          TARGET_ARCH: ${{ inputs.target_arch }}
+        run: |
+          npm install --no-audit --no-fund
+          ARCH_FLAG="--x64"
+          if [ "$TARGET_ARCH" = "arm64" ]; then
+            ARCH_FLAG="--arm64"
+          elif [ "$TARGET_ARCH" = "x86" ]; then
+            ARCH_FLAG="--ia32"
+          fi
+          if [ "$TARGET_PLATFORM" = "windows" ]; then
+            if [ "$TARGET_ARCH" = "x86" ]; then
+              echo "ERROR: 32-bit Windows is not supported. Windows requires 64-bit (amd64 or arm64)." >&2
+              exit 1
+            fi
+            npx electron-builder --win zip "$ARCH_FLAG" --publish never
+          else
+            npx electron-builder --linux tar.gz "$ARCH_FLAG" --publish never
+          fi
+
+      - name: Publish Desktop build to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_ID: ${{ inputs.build_id }}
+          TARGET_PLATFORM: ${{ inputs.target_platform }}
+          TARGET_ARCH: ${{ inputs.target_arch }}
+        run: |
+          SAFE_ID="$(echo "$BUILD_ID" | tr -cd 'a-z0-9')"
+          OUT_NAME="$(cat desktop-build/.desktop-filename | tr -d '\r\n')"
+          if [ "$TARGET_PLATFORM" = "windows" ]; then
+            ART_SRC="$(ls desktop-build/dist/*.zip | head -n 1)"
+            LABEL="Windows 7+ (${TARGET_ARCH})"
+          else
+            ART_SRC="$(ls desktop-build/dist/*.tar.gz | head -n 1)"
+            LABEL="Linux Beta (${TARGET_ARCH})"
+          fi
+          OUT_FILE="$RUNNER_TEMP/${OUT_NAME}"
+          cp "$ART_SRC" "$OUT_FILE"
+          gh release create "build-${SAFE_ID}" "$OUT_FILE" \
+            --title "Modula ${LABEL} (${SAFE_ID})" \
+            --notes "Automatically compiled Modula Desktop build for ${LABEL}. Supports in-place OTA updates." \
+            --prerelease

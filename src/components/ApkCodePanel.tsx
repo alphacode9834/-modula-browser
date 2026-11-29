@@ -3,16 +3,24 @@ import {
   Check,
   Cloud,
   Copy,
+  Cpu,
   Download,
   FileArchive,
   FileCode2,
   Loader2,
+  Monitor,
   Server,
   Smartphone,
   Terminal,
 } from 'lucide-react';
-import type { BrowserConfig, BrowserMetrics } from '../types/browser';
+import type { BrowserConfig, BrowserMetrics, TargetArch, TargetPlatform } from '../types/browser';
 import { generateAndroidProjectFiles } from '../utils/apkGenerator';
+import {
+  generateDesktopProjectFiles,
+  getDefaultArchForPlatform,
+  PLATFORM_TARGETS,
+  resolvePlatformTarget,
+} from '../utils/desktopGenerator';
 import {
   CLOUDFLARE_WORKER_SOURCE,
   generateCloudBuilderKitFiles,
@@ -44,6 +52,7 @@ interface ApkCodePanelProps {
   cloudBuilderUrl: string;
   isPublicMode?: boolean;
   onUpdateCloudBuilderUrl: (url: string) => void;
+  onSelectTargetPlatform: (platform: TargetPlatform, arch: TargetArch) => void;
   onBuildApkOnServer: () => void;
   onExportZipFallback: () => void;
   onOpenPhoneGuide: () => void;
@@ -63,11 +72,17 @@ export function ApkCodePanel({
   cloudBuilderUrl,
   isPublicMode = false,
   onUpdateCloudBuilderUrl,
+  onSelectTargetPlatform,
   onBuildApkOnServer,
   onExportZipFallback,
   onOpenPhoneGuide,
 }: ApkCodePanelProps) {
-  const files = useMemo(() => generateAndroidProjectFiles(config), [config]);
+  const isDesktopTarget = config.targetPlatform === 'windows' || config.targetPlatform === 'linux';
+  const currentTarget = useMemo(() => resolvePlatformTarget(config), [config]);
+  const files = useMemo(
+    () => (isDesktopTarget ? generateDesktopProjectFiles(config) : generateAndroidProjectFiles(config)),
+    [config, isDesktopTarget]
+  );
   const [selectedPath, setSelectedPath] = useState<string>(files[1]?.path ?? files[0].path);
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
@@ -227,8 +242,139 @@ export function ApkCodePanel({
     }
   };
 
+  const archTargetsForPlatform = PLATFORM_TARGETS.filter(
+    (t) => t.platform === config.targetPlatform
+  );
+
   return (
     <div className="space-y-6">
+      {/* Multi-Platform Target & Architecture Selector */}
+      <section
+        aria-labelledby="target-platform-heading"
+        className="bg-white border border-[#E4E7EC] rounded-xl p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 id="target-platform-heading" className="text-base font-semibold text-[#0F172A]">
+              Target OS &amp; CPU Architecture
+            </h2>
+            <p className="text-xs text-[#475569] mt-0.5">
+              Build for Android, Windows 7+ (64-bit AMD64 &amp; ARM64), or Linux Beta (64-bit AMD64, ARM64 &amp; 32-bit x86). All targets include Tab Islands, draggable tabs, and in-place updates.
+            </p>
+          </div>
+          <span className="font-mono text-xs px-2.5 py-1 rounded-md bg-[#F8FAFC] border border-[#E4E7EC] text-[#0F172A] shrink-0">
+            {apkFilename}
+          </span>
+        </div>
+
+        {/* OS Tabs */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          {(
+            [
+              {
+                id: 'android' as TargetPlatform,
+                title: 'Android',
+                subtitle: 'Android 8.0+ · Signed APK',
+                badge: 'Stable',
+                icon: Smartphone,
+              },
+              {
+                id: 'windows' as TargetPlatform,
+                title: 'Windows (Win 7+)',
+                subtitle: '64-bit ONLY (No 32-bit)',
+                badge: 'Stable',
+                icon: Monitor,
+              },
+              {
+                id: 'linux' as TargetPlatform,
+                title: 'Linux',
+                subtitle: '64-bit & 32-bit x86',
+                badge: 'Beta',
+                icon: Terminal,
+              },
+            ]
+          ).map((os) => {
+            const Icon = os.icon;
+            const selected = config.targetPlatform === os.id;
+            return (
+              <button
+                key={os.id}
+                type="button"
+                data-testid={`select-platform-${os.id}`}
+                onClick={() => onSelectTargetPlatform(os.id, getDefaultArchForPlatform(os.id))}
+                className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
+                  selected
+                    ? 'border-[#2563EB] bg-[#EFF6FF]/60 ring-1 ring-[#2563EB]/25'
+                    : 'border-[#E4E7EC] bg-white hover:border-[#CBD5E1]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Icon
+                      className={`w-4 h-4 ${selected ? 'text-[#2563EB]' : 'text-[#64748B]'}`}
+                      aria-hidden="true"
+                    />
+                    <span className="text-sm font-semibold text-[#0F172A]">{os.title}</span>
+                  </div>
+                  <span
+                    className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded ${
+                      os.badge === 'Beta'
+                        ? 'bg-[#FEF3C7] text-[#92400E] border border-[#FDE68A]'
+                        : 'bg-[#F0FDF4] text-[#15803D] border border-[#BBF7D0]'
+                    }`}
+                  >
+                    {os.badge}
+                  </span>
+                </div>
+                <div className="text-[11px] text-[#64748B] mt-1">{os.subtitle}</div>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* CPU Architecture Selector */}
+        <div className="p-3.5 rounded-lg bg-[#F8FAFC] border border-[#E4E7EC] space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[#0F172A] flex items-center gap-1.5">
+              <Cpu className="w-3.5 h-3.5 text-[#2563EB]" aria-hidden="true" />
+              <span>CPU Architecture ({currentTarget.shortLabel})</span>
+            </span>
+            <span className="text-[11px] text-[#64748B]">{currentTarget.minOsNote}</span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {archTargetsForPlatform.map((target) => {
+              const active = currentTarget.arch === target.arch;
+              return (
+                <button
+                  key={`${target.platform}-${target.arch}`}
+                  type="button"
+                  data-testid={`select-arch-${target.platform}-${target.arch}`}
+                  onClick={() => onSelectTargetPlatform(target.platform, target.arch)}
+                  className={`px-3 py-1.5 min-h-[36px] rounded-lg border text-xs font-mono transition-all cursor-pointer ${
+                    active
+                      ? 'bg-[#0F172A] text-white border-[#0F172A] font-semibold'
+                      : 'bg-white text-[#334155] border-[#D0D5DD] hover:border-[#94A3B8]'
+                  }`}
+                >
+                  {target.arch === 'universal'
+                    ? 'Universal APK (ARM64 + ARMv7 + x86_64)'
+                    : target.arch === 'amd64'
+                      ? 'AMD64 (64-bit x86_64)'
+                      : target.arch === 'arm64'
+                        ? 'ARM64 (64-bit)'
+                        : 'x86 (32-bit Linux / i386)'}
+                </button>
+              );
+            })}
+          </div>
+          {config.targetPlatform === 'windows' && (
+            <p className="text-[11px] text-[#475569]">
+              Windows builds support <strong>Windows 7 SP1 through Windows 11</strong> in <strong>64-bit AMD64 &amp; ARM64</strong> only. 32-bit Windows is intentionally excluded; switch to <strong>Linux (Beta)</strong> for 32-bit x86 builds.
+            </p>
+          )}
+        </div>
+      </section>
+
       {isPublicMode ? (
         /* Clean Public Visitor APK Export Card (no server/setup guides) */
         <section
@@ -246,7 +392,7 @@ export function ApkCodePanel({
                   {metrics.enabledCount}/{metrics.totalCount}
                 </span>{' '}
                 selected Chromium modules with R8 dead-code stripping into a signed, privacy-hardened{' '}
-                <code className="font-mono text-[#0F172A]">{apkFilename}</code> (~{metrics.apkSizeMb.toFixed(2)} MB) ready to install on Android.
+                <code className="font-mono text-[#0F172A]">{apkFilename}</code> ({currentTarget.minOsNote}) with true in-place updates.
               </p>
             </div>
 
@@ -257,7 +403,7 @@ export function ApkCodePanel({
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] text-xs font-medium text-[#0F172A] bg-[#F8FAFC] hover:bg-[#F1F5F9] border border-[#E4E7EC] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Smartphone className="w-4 h-4 text-[#475569]" aria-hidden="true" />
-                <span>How to Run on Phone</span>
+                <span>Install Guide</span>
               </button>
               <button
                 type="button"
@@ -290,7 +436,7 @@ export function ApkCodePanel({
             <span>
               Package ID: <code className="font-mono text-[#0F172A]">{config.packageId}</code>
               {' · '}
-              Android 8.0+ required
+              {currentTarget.minOsNote}
             </span>
             <button
               type="button"
@@ -304,7 +450,7 @@ export function ApkCodePanel({
         </section>
       ) : (
         <>
-          {/* Free Automatic Cloud APK Builder (GitHub Actions + Cloudflare Workers) */}
+          {/* Free Automatic Cloud Builder (GitHub Actions + Cloudflare Workers) */}
           <section
             aria-labelledby="cloud-apk-builder-heading"
             className="bg-white border border-[#E4E7EC] rounded-xl p-5 space-y-4"
@@ -314,11 +460,11 @@ export function ApkCodePanel({
                 <div className="flex items-center gap-2">
                   <Cloud className="w-4 h-4 text-[#2563EB] shrink-0" aria-hidden="true" />
                   <h2 id="cloud-apk-builder-heading" className="text-base font-semibold text-[#0F172A]">
-                    Free Automatic Cloud APK Builder (No Credit Card)
+                    Free Automatic Cloud Builder (Android, Windows 7+ &amp; Linux Beta)
                   </h2>
                 </div>
                 <p className="text-xs text-[#475569] mt-1 leading-relaxed">
-                  Connect a free <strong>GitHub Actions</strong> repo + <strong>Cloudflare Worker</strong> so anyone visiting your BONTO page can click <strong>Export {apkFilename}</strong> and automatically download a real, signed Android <code className="font-mono text-[#0F172A]">.apk</code>.
+                  Connect a free <strong>GitHub Actions</strong> repo + <strong>Cloudflare Worker</strong> so anyone can click <strong>Export {apkFilename}</strong> and download a compiled Android APK, Windows 7+ (64-bit) ZIP, or Linux Beta package with true in-place updates.
                 </p>
               </div>
 
@@ -605,7 +751,9 @@ export function ApkCodePanel({
           <div className="flex items-center gap-2 min-w-0">
             <FileCode2 className="w-4 h-4 text-[#2563EB] shrink-0" aria-hidden="true" />
             <h3 id="source-inspector-heading" className="text-sm font-semibold text-[#0F172A] truncate">
-              Generated Android Source Inspector
+              {isDesktopTarget
+                ? `Generated ${currentTarget.shortLabel} Desktop Source Inspector`
+                : 'Generated Android Source Inspector'}
             </h3>
           </div>
           <button
@@ -630,7 +778,7 @@ export function ApkCodePanel({
         {/* File selector tabs */}
         <div
           role="tablist"
-          aria-label="Generated Android project files"
+          aria-label="Generated project files"
           className="flex items-center gap-1 px-3 py-2 bg-[#F8FAFC] border-b border-[#ECEFF3] overflow-x-auto no-scrollbar"
         >
           {files.slice(0, 7).map((file) => {
@@ -669,7 +817,9 @@ export function ApkCodePanel({
         <div className="px-4 py-2.5 bg-[#F8FAFC] border-t border-[#ECEFF3] flex items-center gap-2 text-xs text-[#64748B]">
           <Terminal className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
           <span>
-            Gradle compiles {files.length} generated Android files into a signed {apkFilename} (~{metrics.apkSizeMb.toFixed(2)} MB) with disabled modules removed by R8.
+            {isDesktopTarget
+              ? `Electron 22 Chromium LTS packages ${files.length} generated desktop files into ${apkFilename} (${currentTarget.minOsNote}) with in-place OTA updates.`
+              : `Gradle compiles ${files.length} generated Android files into a signed ${apkFilename} (~${metrics.apkSizeMb.toFixed(2)} MB) with persistent in-place update signing.`}
           </span>
         </div>
       </section>

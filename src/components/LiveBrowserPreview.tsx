@@ -5,21 +5,27 @@ import {
   Bookmark,
   BookOpen,
   CheckCircle2,
+  Clock,
   CloudDownload,
   Download,
   ExternalLink,
   Flame,
+  FolderPlus,
+  GripVertical,
   HardDrive,
   Home,
   Languages,
   Layers,
   Loader2,
+  Lock,
   Maximize2,
   Minimize2,
   Monitor,
+  Pin,
   Plus,
   Puzzle,
   RefreshCw,
+  RotateCcw,
   RotateCw,
   Search,
   Settings,
@@ -46,11 +52,14 @@ import type {
   BrowserThemeMode,
   DownloadItem,
   ExtensionCategory,
+  HistoryEntry,
   ModuleCategory,
   ModuleId,
   SearchEngineId,
+  TabIsland,
 } from '../types/browser';
 import { resolveNavigationInput } from '../utils/browserEngine';
+import { resolvePlatformTarget } from '../utils/desktopGenerator';
 import { MODULA_LAUNCHER_ICON_PNG_B64 } from '../utils/modulaIconData';
 import {
   BROWSER_RELEASE_UPDATE,
@@ -104,6 +113,8 @@ function highlightMatches(text: string, query: string): React.ReactNode {
 const BROWSER_UI_VERSION_KEY = 'modula_preview_ui_version_v1';
 const PREVIEW_BOOKMARKS_KEY = 'modula_preview_bookmarks_v1';
 const PREVIEW_EXTENSIONS_KEY = 'modula_preview_extensions_v1';
+const PREVIEW_HISTORY_KEY = 'modula_preview_history_v1';
+const ISLAND_COLORS = ['#2563EB', '#059669', '#D97706', '#7C3AED', '#DC2626', '#0891B2'];
 
 interface SavedBookmarkItem {
   id: string;
@@ -130,8 +141,15 @@ export function LiveBrowserPreview({
   onToggleModule,
 }: LiveBrowserPreviewProps) {
   const m = config.enabledModules;
+  const platformTarget = useMemo(() => resolvePlatformTarget(config), [config]);
+  const isDesktopTarget = config.targetPlatform === 'windows' || config.targetPlatform === 'linux';
 
   const [tabs, setTabs] = useState<BrowserTab[]>([createInitialTab()]);
+  const [islands, setIslands] = useState<TabIsland[]>([]);
+  const [closedTabs, setClosedTabs] = useState<Array<{ title: string; url: string; islandId?: string | null }>>([]);
+  const [dragTabId, setDragTabId] = useState<string | null>(null);
+  const [dropTargetTabId, setDropTargetTabId] = useState<string | null>(null);
+  const [dropTargetIslandId, setDropTargetIslandId] = useState<string | null>(null);
   const [activeTabId, setActiveTabId] = useState<string>('tab-1');
   const [addressInput, setAddressInput] = useState<string>('');
   const [isLoading, setIsLoading] = useState(false);
@@ -147,15 +165,29 @@ export function LiveBrowserPreview({
   const [omniboxFocused, setOmniboxFocused] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<
-    'general' | 'bookmarks' | 'modules' | 'store' | 'updates'
+    'general' | 'bookmarks' | 'history' | 'modules' | 'store' | 'updates'
   >('general');
   const [localThemeOverride, setLocalThemeOverride] = useState<BrowserThemeMode | null>(null);
   const [localSearchOverride, setLocalSearchOverride] = useState<SearchEngineId | null>(null);
   const [localFontOverride, setLocalFontOverride] = useState<number | null>(null);
   const [localBottomOverride, setLocalBottomOverride] = useState<boolean | null>(null);
+  const [updateProgressPct, setUpdateProgressPct] = useState<number>(0);
+  const [updateStageLabel, setUpdateStageLabel] = useState<string | null>(null);
   const [savedBookmarks, setSavedBookmarks] = useState<SavedBookmarkItem[]>(() => {
     try {
       const raw = window.localStorage.getItem(PREVIEW_BOOKMARKS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+  const [browsingHistory, setBrowsingHistory] = useState<HistoryEntry[]>(() => {
+    try {
+      const raw = window.localStorage.getItem(PREVIEW_HISTORY_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) return parsed;
@@ -231,6 +263,14 @@ export function LiveBrowserPreview({
       // ignore storage error
     }
   }, [installedExtensions]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(PREVIEW_HISTORY_KEY, JSON.stringify(browsingHistory));
+    } catch {
+      // ignore storage error
+    }
+  }, [browsingHistory]);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -459,6 +499,8 @@ export function LiveBrowserPreview({
 
   const handleApplyBrowserUpdate = async () => {
     setIsUpdatingBrowser(true);
+    setUpdateProgressPct(18);
+    setUpdateStageLabel('Checking signed release & syncing module scripts...');
     try {
       const endpoint = resolveRegistryEndpoint('/browser-update');
       let release = availableRelease ?? BROWSER_RELEASE_UPDATE;
@@ -468,6 +510,12 @@ export function LiveBrowserPreview({
           release = (await res.json()) as BrowserReleaseUpdate;
         }
       }
+      setUpdateProgressPct(58);
+      setUpdateStageLabel('Downloading in-place package (preserving bookmarks, history & islands)...');
+      await new Promise((r) => window.setTimeout(r, 320));
+      setUpdateProgressPct(92);
+      setUpdateStageLabel('Applying in-place update without reinstalling...');
+      await new Promise((r) => window.setTimeout(r, 260));
       setAvailableRelease(release);
       setBrowserVersion(release.latestVersion);
       try {
@@ -475,9 +523,15 @@ export function LiveBrowserPreview({
       } catch {
         // ignore storage error
       }
-      setUpdateCheckStatus(`Installed Modula v${release.latestVersion} (${release.releaseName}).`);
-      showToast(`Updated browser to v${release.latestVersion} — ${release.releaseName}`);
+      setUpdateProgressPct(100);
+      setUpdateStageLabel(null);
+      setUpdateCheckStatus(
+        `Updated in-place to v${release.latestVersion} (${release.releaseName}) — all bookmarks, history, and Tab Islands preserved.`
+      );
+      showToast(`In-place update applied: v${release.latestVersion}`);
     } catch {
+      setUpdateStageLabel(null);
+      setUpdateProgressPct(0);
       showToast('Could not download browser update');
     } finally {
       setIsUpdatingBrowser(false);
@@ -506,7 +560,7 @@ export function LiveBrowserPreview({
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
   const activeSearchEngine = localSearchOverride ?? config.searchEngine;
   const activeFontScale = localFontOverride ?? (m['theme-engine'] ? config.fontScale : 100);
-  const isBottomOmnibox = localBottomOverride ?? m['bottom-omnibox'];
+  const isBottomOmnibox = isDesktopTarget ? false : (localBottomOverride ?? m['bottom-omnibox']);
 
   const displayAddressValue = useMemo(() => {
     if (omniboxFocused || activeTab.url === 'modula://start') {
@@ -746,6 +800,18 @@ export function LiveBrowserPreview({
       })
     );
 
+    if (resolved.url !== 'modula://start') {
+      setBrowsingHistory((prev) => [
+        {
+          id: `hist-${Date.now()}`,
+          title: resolved.title,
+          url: resolved.url,
+          visitedAt: Date.now(),
+        },
+        ...prev.filter((h) => h.url !== resolved.url).slice(0, 49),
+      ]);
+    }
+
     window.setTimeout(() => {
       setIsLoading(false);
     }, loadDelay);
@@ -789,20 +855,24 @@ export function LiveBrowserPreview({
     );
   };
 
-  const handleNewTab = () => {
+  const handleNewTab = (initialUrl?: string, islandId?: string | null) => {
     closeAllOverlays();
     if (!m['multi-tab-strip']) {
-      navigateTo('modula://start');
+      navigateTo(initialUrl || 'modula://start');
       return;
     }
-    const id = `tab-${Date.now()}`;
+    const id = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+    const resolved = initialUrl ? resolveNavigationInput(initialUrl, activeSearchEngine) : null;
+    const targetUrl = resolved ? resolved.url : 'modula://start';
     const newTab: BrowserTab = {
       id,
-      title: 'New Tab',
-      url: 'modula://start',
-      history: ['modula://start'],
+      title: resolved ? resolved.title : 'New Tab',
+      url: targetUrl,
+      history: [targetUrl],
       historyIndex: 0,
       frozen: false,
+      pinned: false,
+      islandId: islandId ?? null,
     };
     setTabs((prev) => [
       ...prev.map((t) => (m['tab-freezer'] ? { ...t, frozen: true } : t)),
@@ -822,6 +892,18 @@ export function LiveBrowserPreview({
   };
 
   const handleCloseTab = (id: string) => {
+    const target = tabs.find((t) => t.id === id);
+    if (!target) return;
+    if (target.pinned) {
+      showToast('Unpin tab before closing');
+      return;
+    }
+    if (target.url !== 'modula://start') {
+      setClosedTabs((prev) => [
+        { title: target.title, url: target.url, islandId: target.islandId ?? null },
+        ...prev.slice(0, 14),
+      ]);
+    }
     if (tabs.length <= 1) {
       const fresh = createInitialTab();
       setTabs([fresh]);
@@ -835,17 +917,127 @@ export function LiveBrowserPreview({
     }
   };
 
+  const handleReopenClosedTab = useCallback(() => {
+    setClosedTabs((prev) => {
+      if (prev.length === 0) return prev;
+      const [latest, ...rest] = prev;
+      const id = `tab-${Date.now()}`;
+      const resolved = resolveNavigationInput(latest.url, activeSearchEngine);
+      const restored: BrowserTab = {
+        id,
+        title: latest.title || resolved.title,
+        url: resolved.url,
+        history: [resolved.url],
+        historyIndex: 0,
+        frozen: false,
+        pinned: false,
+        islandId: latest.islandId ?? null,
+      };
+      setTabs((cur) => [...cur, restored]);
+      setActiveTabId(id);
+      showToast(`Reopened tab: ${restored.title}`);
+      return rest;
+    });
+  }, [activeSearchEngine, showToast]);
+
+  // Support Ctrl+Shift+T / Cmd+Shift+T to reopen last closed tab
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 't') {
+        if (closedTabs.length > 0) {
+          e.preventDefault();
+          handleReopenClosedTab();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [closedTabs.length, handleReopenClosedTab]);
+
+  const handleTogglePinTab = (id: string) => {
+    setTabs((prev) => {
+      const updated = prev.map((t) => (t.id === id ? { ...t, pinned: !t.pinned } : t));
+      const pinned = updated.filter((t) => t.pinned);
+      const regular = updated.filter((t) => !t.pinned);
+      return [...pinned, ...regular];
+    });
+  };
+
+  const handleCreateTabIsland = (tabId?: string) => {
+    const targetId = tabId ?? activeTab.id;
+    const nextNum = islands.length + 1;
+    const newIsland: TabIsland = {
+      id: `isl-${Date.now()}-${nextNum}`,
+      name: `Island ${nextNum}`,
+      color: ISLAND_COLORS[(nextNum - 1) % ISLAND_COLORS.length],
+      collapsed: false,
+    };
+    setIslands((prev) => [...prev, newIsland]);
+    setTabs((prev) =>
+      prev.map((t) => (t.id === targetId ? { ...t, islandId: newIsland.id } : t))
+    );
+    showToast(`Created Tab Island "${newIsland.name}" — drag tabs onto it to group`);
+  };
+
+  const handleAssignTabToIsland = (tabId: string, islandId: string | null) => {
+    setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, islandId } : t)));
+  };
+
+  const handleToggleIslandCollapse = (islandId: string) => {
+    setIslands((prev) =>
+      prev.map((isl) => (isl.id === islandId ? { ...isl, collapsed: !isl.collapsed } : isl))
+    );
+  };
+
+  const handleCloseIsland = (islandId: string) => {
+    setTabs((prev) =>
+      prev.map((t) => (t.islandId === islandId ? { ...t, islandId: null } : t))
+    );
+    setIslands((prev) => prev.filter((isl) => isl.id !== islandId));
+    showToast('Ungrouped Tab Island');
+  };
+
+  const handleReorderTab = (sourceId: string, targetId: string) => {
+    if (!sourceId || !targetId || sourceId === targetId) return;
+    setTabs((prev) => {
+      const fromIdx = prev.findIndex((t) => t.id === sourceId);
+      const toIdx = prev.findIndex((t) => t.id === targetId);
+      if (fromIdx < 0 || toIdx < 0) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      // Inherit target tab's island if dragged directly onto an island member
+      const targetIsland = prev[toIdx]?.islandId ?? null;
+      next.splice(toIdx, 0, { ...moved, islandId: targetIsland });
+      return next;
+    });
+  };
+
+  const handleMoveTabByOffset = (tabId: string, delta: number) => {
+    setTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tabId);
+      const nextIdx = idx + delta;
+      if (idx < 0 || nextIdx < 0 || nextIdx >= prev.length) return prev;
+      const copy = [...prev];
+      const [moved] = copy.splice(idx, 1);
+      copy.splice(nextIdx, 0, moved);
+      return copy;
+    });
+  };
+
   const handleBurnSession = () => {
     closeAllOverlays();
     const fresh = createInitialTab();
     setTabs([fresh]);
+    setIslands([]);
+    setClosedTabs([]);
+    setBrowsingHistory([]);
     setActiveTabId(fresh.id);
     setDownloads([]);
     setFindQuery('');
     setFindBarOpen(false);
     setReaderActive(false);
     setCookieDismissedUrls({});
-    setBurnMessage('Session cookies, cache, and tabs wiped.');
+    setBurnMessage('Session cookies, history, islands, and tabs wiped.');
     window.setTimeout(() => setBurnMessage(null), 2200);
   };
 
@@ -908,6 +1100,12 @@ export function LiveBrowserPreview({
               : undefined
           }
         >
+          {activeTab.url.startsWith('https://') && (
+            <Lock
+              className="w-3 h-3 text-[#16A34A] shrink-0"
+              aria-hidden="true"
+            />
+          )}
           {isAdShieldActive && (
             <span
               title="Ad & Tracker Shield active"
@@ -1107,54 +1305,185 @@ export function LiveBrowserPreview({
 
   const tabStripBlock = m['multi-tab-strip'] ? (
     <div
+      data-testid="preview-tab-strip"
       className={`border-b flex items-center gap-1.5 overflow-x-auto no-scrollbar ${chromeBg} ${
         isAuroraUi ? 'px-3 py-2' : 'px-2 py-1.5'
       }`}
     >
-      {tabs.map((tab) => {
-        const isCurrent = tab.id === activeTab.id;
-        return (
-          <div
-            key={tab.id}
-            style={isAuroraUi && isCurrent ? { borderColor: `${effectiveAccent}66` } : undefined}
-            className={`group flex items-center gap-1.5 text-[11px] max-w-[138px] shrink-0 transition-all ${
-              isAuroraUi
-                ? isCurrent
-                  ? 'pl-3 pr-1.5 py-1 rounded-full bg-current/10 border font-semibold shadow-xs'
-                  : 'pl-2.5 pr-1.5 py-1 rounded-full opacity-65 hover:opacity-100'
-                : isCurrent
-                  ? 'pl-2.5 pr-1 py-1 rounded-md bg-current/12 font-semibold'
-                  : 'pl-2.5 pr-1 py-1 rounded-md opacity-70 hover:opacity-100'
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => handleSwitchTab(tab.id)}
-              className="truncate text-left cursor-pointer"
+      {(() => {
+        const renderedIslandIds = new Set<string>();
+        const nodes: React.ReactNode[] = [];
+        for (const tab of tabs) {
+          const isl = tab.islandId ? islands.find((i) => i.id === tab.islandId) : undefined;
+          if (isl && !renderedIslandIds.has(isl.id)) {
+            renderedIslandIds.add(isl.id);
+            const islCount = tabs.filter((t) => t.islandId === isl.id).length;
+            const isDropTarget = dropTargetIslandId === isl.id;
+            nodes.push(
+              <button
+                key={`isl-chip-${isl.id}`}
+                type="button"
+                data-testid={`tab-island-pill-${isl.id}`}
+                onClick={() => handleToggleIslandCollapse(isl.id)}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDropTargetIslandId(isl.id);
+                  setDropTargetTabId(null);
+                }}
+                onDragLeave={() => setDropTargetIslandId((cur) => (cur === isl.id ? null : cur))}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  if (dragTabId) {
+                    handleAssignTabToIsland(dragTabId, isl.id);
+                    showToast(`Moved tab into ${isl.name}`);
+                  }
+                  setDragTabId(null);
+                  setDropTargetIslandId(null);
+                }}
+                style={{
+                  backgroundColor: isl.color,
+                  boxShadow: isDropTarget ? `0 0 0 2px #FFFFFF, 0 0 0 4px ${isl.color}` : undefined,
+                }}
+                title={`${isl.name} (${islCount} tab${islCount === 1 ? '' : 's'}) — click to ${isl.collapsed ? 'expand' : 'collapse'}, or drag tabs here`}
+                className="px-2 py-0.5 rounded-full text-[10px] font-semibold text-white whitespace-nowrap shrink-0 cursor-pointer transition-transform active:scale-95"
+              >
+                {isl.name} ({islCount}){isl.collapsed ? ' +' : ''}
+              </button>
+            );
+          }
+
+          if (isl && isl.collapsed && tab.id !== activeTab.id) {
+            continue;
+          }
+
+          const isCurrent = tab.id === activeTab.id;
+          const isBeingDragged = dragTabId === tab.id;
+          const isDropOver = dropTargetTabId === tab.id && dragTabId !== tab.id;
+
+          nodes.push(
+            <div
+              key={tab.id}
+              data-testid={`browser-tab-${tab.id}`}
+              draggable
+              onDragStart={(e) => {
+                setDragTabId(tab.id);
+                e.dataTransfer.effectAllowed = 'move';
+                e.dataTransfer.setData('text/plain', tab.id);
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'move';
+                if (dragTabId && dragTabId !== tab.id) {
+                  setDropTargetTabId(tab.id);
+                  setDropTargetIslandId(null);
+                }
+              }}
+              onDragLeave={() => {
+                setDropTargetTabId((cur) => (cur === tab.id ? null : cur));
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                const src = dragTabId || e.dataTransfer.getData('text/plain');
+                if (src && src !== tab.id) {
+                  handleReorderTab(src, tab.id);
+                }
+                setDragTabId(null);
+                setDropTargetTabId(null);
+                setDropTargetIslandId(null);
+              }}
+              onDragEnd={() => {
+                setDragTabId(null);
+                setDropTargetTabId(null);
+                setDropTargetIslandId(null);
+              }}
+              style={{
+                borderColor: isDropOver
+                  ? effectiveAccent
+                  : isl
+                    ? isl.color
+                    : isAuroraUi && isCurrent
+                      ? `${effectiveAccent}66`
+                      : undefined,
+                boxShadow: isDropOver ? `-2px 0 0 0 ${effectiveAccent}` : undefined,
+              }}
+              title="Drag to reorder tab or drop onto a Tab Island"
+              className={`group flex items-center gap-1 text-[11px] shrink-0 transition-all cursor-grab active:cursor-grabbing ${
+                tab.pinned ? 'max-w-[78px]' : 'max-w-[144px]'
+              } ${isBeingDragged ? 'opacity-45 scale-95' : ''} ${
+                isAuroraUi
+                  ? isCurrent
+                    ? 'pl-2 pr-1.5 py-1 rounded-full bg-current/10 border font-semibold shadow-xs'
+                    : 'pl-2 pr-1.5 py-1 rounded-full border border-transparent opacity-70 hover:opacity-100'
+                  : isCurrent
+                    ? 'pl-2 pr-1 py-1 rounded-md bg-current/12 border font-semibold'
+                    : 'pl-2 pr-1 py-1 rounded-md border border-transparent opacity-70 hover:opacity-100'
+              }`}
             >
-              {tab.title}
-            </button>
-            <button
-              type="button"
-              onClick={() => handleCloseTab(tab.id)}
-              aria-label={`Close tab ${tab.title}`}
-              className="p-0.5 rounded-full hover:bg-current/15 cursor-pointer shrink-0"
-            >
-              <X className="w-3 h-3" aria-hidden="true" />
-            </button>
-          </div>
-        );
-      })}
+              <GripVertical className="w-2.5 h-2.5 opacity-40 shrink-0" aria-hidden="true" />
+              {tab.pinned && (
+                <Pin className="w-2.5 h-2.5 shrink-0" style={{ color: effectiveAccent }} aria-hidden="true" />
+              )}
+              <button
+                type="button"
+                onClick={() => handleSwitchTab(tab.id)}
+                className="truncate text-left cursor-pointer"
+              >
+                {tab.title}
+              </button>
+              {!tab.pinned && (
+                <button
+                  type="button"
+                  onClick={() => handleCloseTab(tab.id)}
+                  aria-label={`Close tab ${tab.title}`}
+                  className="p-0.5 rounded-full hover:bg-current/15 cursor-pointer shrink-0"
+                >
+                  <X className="w-3 h-3" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          );
+        }
+        return nodes;
+      })()}
+
       <button
         type="button"
-        onClick={handleNewTab}
+        onClick={() => handleNewTab()}
         aria-label="Open new browser tab"
+        title="New Tab"
         className={`w-6 h-6 flex items-center justify-center hover:bg-current/10 cursor-pointer shrink-0 ${
           isAuroraUi ? 'rounded-full border border-current/15' : 'rounded-md'
         }`}
       >
         <Plus className="w-3.5 h-3.5" aria-hidden="true" />
       </button>
+
+      <button
+        type="button"
+        onClick={() => handleCreateTabIsland(activeTab.id)}
+        aria-label="Create Tab Island for current tab"
+        title="Group active tab into a new Tab Island"
+        className={`px-1.5 h-6 inline-flex items-center gap-1 text-[10px] font-semibold hover:bg-current/10 cursor-pointer shrink-0 ${
+          isAuroraUi ? 'rounded-full border border-current/15' : 'rounded-md border border-current/15'
+        }`}
+      >
+        <FolderPlus className="w-3 h-3" aria-hidden="true" />
+        <span>Island</span>
+      </button>
+
+      {closedTabs.length > 0 && (
+        <button
+          type="button"
+          onClick={handleReopenClosedTab}
+          aria-label="Reopen last closed tab"
+          title="Reopen Closed Tab (Ctrl+Shift+T)"
+          style={{ color: effectiveAccent }}
+          className="px-1.5 h-6 inline-flex items-center gap-1 text-[10px] font-semibold hover:bg-current/10 rounded-md cursor-pointer shrink-0"
+        >
+          <RotateCcw className="w-3 h-3" aria-hidden="true" />
+          <span>Undo</span>
+        </button>
+      )}
     </div>
   ) : null;
 
@@ -1192,32 +1521,63 @@ export function LiveBrowserPreview({
   const deviceShell = (
     <div
       data-testid="live-browser-preview"
-      className={`flex flex-col overflow-hidden border border-[#1E293B] bg-[#0B1120] shadow-xl ${
-        isFullscreen
-          ? 'w-full max-w-[460px] h-[86vh] rounded-[32px] p-2.5'
-          : 'w-full max-w-[388px] h-[560px] xl:h-[580px] rounded-[30px] p-2.5'
+      className={`flex flex-col overflow-hidden border border-[#1E293B] bg-[#0B1120] shadow-xl transition-all ${
+        isDesktopTarget
+          ? isFullscreen
+            ? 'w-full max-w-[920px] h-[86vh] rounded-2xl p-1.5'
+            : 'w-full max-w-[440px] h-[560px] xl:h-[580px] rounded-2xl p-1.5'
+          : isFullscreen
+            ? 'w-full max-w-[460px] h-[86vh] rounded-[32px] p-2.5'
+            : 'w-full max-w-[388px] h-[560px] xl:h-[580px] rounded-[30px] p-2.5'
       }`}
     >
-      {/* Android Screen Interior */}
-      <div className="relative flex-1 flex flex-col rounded-[22px] overflow-hidden bg-white">
-        {/* Android Status Bar */}
-        <div
-          className={`px-4 py-1.5 flex items-center justify-between text-[11px] font-mono tabular-nums select-none ${
-            effectiveTheme === 'light'
-              ? 'bg-white text-[#0F172A]'
-              : effectiveTheme === 'sepia'
-                ? 'bg-[#F5EFE2] text-[#2C2416]'
-                : effectiveTheme === 'midnight'
-                  ? 'bg-[#0B132B] text-[#E2E8F0]'
-                  : effectiveTheme === 'amoled'
-                    ? 'bg-black text-white'
-                    : 'bg-[#0F172A] text-white'
-          }`}
-        >
-          <span>14:40</span>
-          <span className="text-[10px] opacity-75 truncate max-w-[160px]">{config.appName}</span>
-          <span>5G · 94%</span>
-        </div>
+      {/* Screen Interior */}
+      <div
+        className={`relative flex-1 flex flex-col overflow-hidden bg-white ${
+          isDesktopTarget ? 'rounded-xl' : 'rounded-[22px]'
+        }`}
+      >
+        {/* Status / Window Title Bar */}
+        {isDesktopTarget ? (
+          <div
+            className={`px-3 py-1.5 flex items-center justify-between text-[11px] font-mono select-none border-b ${chromeBg}`}
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="font-semibold truncate">{config.appName}</span>
+              <span className="text-[9px] px-1.5 py-0.5 rounded bg-current/10 uppercase shrink-0">
+                {platformTarget.shortLabel}
+              </span>
+              {platformTarget.isBeta && (
+                <span className="text-[9px] px-1.5 py-0.5 rounded bg-[#D97706] text-white font-bold uppercase shrink-0">
+                  Beta
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 opacity-60 shrink-0" aria-hidden="true">
+              <span className="w-2.5 h-2.5 rounded-full bg-current/40 inline-block" />
+              <span className="w-2.5 h-2.5 rounded-full bg-current/40 inline-block" />
+              <span className="w-2.5 h-2.5 rounded-full bg-[#EF4444]/80 inline-block" />
+            </div>
+          </div>
+        ) : (
+          <div
+            className={`px-4 py-1.5 flex items-center justify-between text-[11px] font-mono tabular-nums select-none ${
+              effectiveTheme === 'light'
+                ? 'bg-white text-[#0F172A]'
+                : effectiveTheme === 'sepia'
+                  ? 'bg-[#F5EFE2] text-[#2C2416]'
+                  : effectiveTheme === 'midnight'
+                    ? 'bg-[#0B132B] text-[#E2E8F0]'
+                    : effectiveTheme === 'amoled'
+                      ? 'bg-black text-white'
+                      : 'bg-[#0F172A] text-white'
+            }`}
+          >
+            <span>14:40</span>
+            <span className="text-[10px] opacity-75 truncate max-w-[160px]">{config.appName}</span>
+            <span>5G · 94%</span>
+          </div>
+        )}
 
         {/* Loading Progress Hairline */}
         <div className="h-0.5 w-full bg-transparent overflow-hidden">
@@ -1774,12 +2134,19 @@ export function LiveBrowserPreview({
               <div className="flex items-center justify-between pb-3 border-b border-current/10">
                 <span className="text-xs font-semibold flex items-center gap-1.5">
                   <Layers className="w-3.5 h-3.5" aria-hidden="true" />
-                  Open Tabs ({tabs.length})
+                  Tabs ({tabs.length}) · Islands ({islands.length})
                 </span>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={handleNewTab}
+                    onClick={() => handleCreateTabIsland(activeTab.id)}
+                    className="px-2 py-1 text-[10px] font-semibold border border-current/20 rounded-md cursor-pointer"
+                  >
+                    + Island
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleNewTab()}
                     style={{ backgroundColor: effectiveAccent }}
                     className="px-2.5 py-1 text-[11px] font-semibold text-white rounded-md cursor-pointer"
                   >
@@ -1795,37 +2162,137 @@ export function LiveBrowserPreview({
                   </button>
                 </div>
               </div>
+
+              {closedTabs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleReopenClosedTab}
+                  style={{ borderColor: `${effectiveAccent}55`, color: effectiveAccent }}
+                  className="mt-2.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Reopen Closed Tab ({closedTabs.length}) · Ctrl+Shift+T</span>
+                </button>
+              )}
+
+              {islands.length > 0 && (
+                <div className="mt-2.5 flex flex-wrap gap-1.5">
+                  {islands.map((isl) => (
+                    <div
+                      key={isl.id}
+                      style={{ backgroundColor: isl.color }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold text-white"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleToggleIslandCollapse(isl.id)}
+                        className="cursor-pointer"
+                      >
+                        {isl.name} ({tabs.filter((t) => t.islandId === isl.id).length}){isl.collapsed ? ' +' : ''}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleCloseIsland(isl.id)}
+                        aria-label={`Ungroup ${isl.name}`}
+                        className="hover:opacity-75 cursor-pointer"
+                      >
+                        <X className="w-2.5 h-2.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <div className="mt-3 space-y-2 overflow-y-auto flex-1">
-                {tabs.map((tab) => (
-                  <div
-                    key={tab.id}
-                    className={`p-2.5 rounded-lg border flex items-center justify-between gap-2 ${
-                      tab.id === activeTab.id
-                        ? 'border-current/40 bg-current/5'
-                        : 'border-current/15'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleSwitchTab(tab.id)}
-                      className="text-left min-w-0 flex-1 cursor-pointer"
+                {tabs.map((tab, idx) => {
+                  const isl = tab.islandId ? islands.find((i) => i.id === tab.islandId) : undefined;
+                  return (
+                    <div
+                      key={tab.id}
+                      style={isl ? { borderColor: isl.color } : undefined}
+                      className={`p-2.5 rounded-lg border space-y-2 ${
+                        tab.id === activeTab.id
+                          ? 'border-current/40 bg-current/5'
+                          : 'border-current/15'
+                      }`}
                     >
-                      <div className="text-xs font-semibold truncate">{tab.title}</div>
-                      <div className="text-[10px] font-mono opacity-60 truncate">
-                        {tab.url}
-                        {tab.frozen ? ' · Frozen (RAM reclaimed)' : ''}
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleSwitchTab(tab.id)}
+                          className="text-left min-w-0 flex-1 cursor-pointer"
+                        >
+                          <div className="text-xs font-semibold truncate flex items-center gap-1">
+                            {tab.pinned && <Pin className="w-3 h-3 shrink-0" style={{ color: effectiveAccent }} />}
+                            {isl && (
+                              <span
+                                style={{ backgroundColor: isl.color }}
+                                className="px-1.5 py-0.5 rounded text-[9px] text-white shrink-0"
+                              >
+                                {isl.name}
+                              </span>
+                            )}
+                            <span className="truncate">{tab.title}</span>
+                          </div>
+                          <div className="text-[10px] font-mono opacity-60 truncate">
+                            {tab.url}
+                            {tab.frozen ? ' · Frozen (RAM reclaimed)' : ''}
+                          </div>
+                        </button>
+                        {!tab.pinned && (
+                          <button
+                            type="button"
+                            onClick={() => handleCloseTab(tab.id)}
+                            aria-label={`Close ${tab.title}`}
+                            className="p-1 opacity-70 hover:opacity-100 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        )}
                       </div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleCloseTab(tab.id)}
-                      aria-label={`Close ${tab.title}`}
-                      className="p-1 opacity-70 hover:opacity-100 cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" aria-hidden="true" />
-                    </button>
-                  </div>
-                ))}
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                        <button
+                          type="button"
+                          onClick={() => handleTogglePinTab(tab.id)}
+                          className="px-2 py-0.5 rounded border border-current/20 font-medium cursor-pointer"
+                        >
+                          {tab.pinned ? 'Unpin' : 'Pin'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            tab.islandId
+                              ? handleAssignTabToIsland(tab.id, null)
+                              : islands.length > 0
+                                ? handleAssignTabToIsland(tab.id, islands[0].id)
+                                : handleCreateTabIsland(tab.id)
+                          }
+                          className="px-2 py-0.5 rounded border border-current/20 font-medium cursor-pointer"
+                        >
+                          {tab.islandId ? 'Ungroup' : islands.length > 0 ? `Add to ${islands[0].name}` : '+ Island'}
+                        </button>
+                        {idx > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handleMoveTabByOffset(tab.id, -1)}
+                            className="px-2 py-0.5 rounded border border-current/20 font-medium cursor-pointer"
+                          >
+                            Move Left
+                          </button>
+                        )}
+                        {idx < tabs.length - 1 && (
+                          <button
+                            type="button"
+                            onClick={() => handleMoveTabByOffset(tab.id, 1)}
+                            className="px-2 py-0.5 rounded border border-current/20 font-medium cursor-pointer"
+                          >
+                            Move Right
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1901,6 +2368,7 @@ export function LiveBrowserPreview({
                   [
                     { id: 'general', label: 'General' },
                     { id: 'bookmarks', label: `Bookmarks (${savedBookmarks.length})` },
+                    { id: 'history', label: `History (${browsingHistory.length})` },
                     { id: 'modules', label: `Modules (${metrics.enabledCount})` },
                     { id: 'store', label: 'Ext Store' },
                     { id: 'updates', label: 'Updates' },
@@ -1993,8 +2461,30 @@ export function LiveBrowserPreview({
 
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between text-[11px]">
-                        <span className="font-semibold opacity-75">Text Zoom</span>
-                        <span className="font-mono tabular-nums">{activeFontScale}%</span>
+                        <span className="font-semibold opacity-75">Page Zoom</span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setLocalFontOverride(Math.max(85, activeFontScale - 5))}
+                            className="px-1.5 py-0.5 rounded border border-current/20 font-mono text-[10px] cursor-pointer"
+                          >
+                            -
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setLocalFontOverride(100)}
+                            className="px-1.5 py-0.5 rounded border border-current/20 font-mono tabular-nums text-[10px] cursor-pointer"
+                          >
+                            {activeFontScale}%
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setLocalFontOverride(Math.min(125, activeFontScale + 5))}
+                            className="px-1.5 py-0.5 rounded border border-current/20 font-mono text-[10px] cursor-pointer"
+                          >
+                            +
+                          </button>
+                        </div>
                       </div>
                       <input
                         type="range"
@@ -2007,6 +2497,50 @@ export function LiveBrowserPreview({
                       />
                     </div>
                   </>
+                )}
+
+                {settingsTab === 'history' && (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-[11px] font-semibold flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Browsing History ({browsingHistory.length})</span>
+                      </div>
+                      {browsingHistory.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setBrowsingHistory([]);
+                            showToast('Browsing history cleared');
+                          }}
+                          className="text-[10px] font-semibold text-[#DC2626] hover:underline cursor-pointer"
+                        >
+                          Clear History
+                        </button>
+                      )}
+                    </div>
+                    {browsingHistory.length === 0 ? (
+                      <p className="text-[11px] opacity-65">
+                        No visited pages yet. Navigate to any site or demo article and it will appear here automatically.
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {browsingHistory.map((item) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => navigateTo(item.url)}
+                            className={`w-full text-left p-2.5 border border-current/15 hover:border-current/35 transition-colors cursor-pointer ${
+                              isAuroraUi ? 'rounded-xl' : 'rounded-lg'
+                            }`}
+                          >
+                            <div className="text-[11px] font-semibold truncate">{item.title}</div>
+                            <div className="text-[10px] font-mono opacity-60 truncate">{item.url}</div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 )}
 
                 {settingsTab === 'bookmarks' && (
@@ -2677,15 +3211,26 @@ export function LiveBrowserPreview({
                             {isUpdatingBrowser ? (
                               <>
                                 <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                                <span>Downloading v{rel.latestVersion}...</span>
+                                <span>Updating in-place ({updateProgressPct}%)...</span>
                               </>
                             ) : (
                               <>
                                 <CloudDownload className="w-3.5 h-3.5" aria-hidden="true" />
-                                <span>Download &amp; Apply Update v{rel.latestVersion}</span>
+                                <span>Update In-Place to v{rel.latestVersion} (Keep All Data)</span>
                               </>
                             )}
                           </button>
+                          {updateStageLabel && (
+                            <div className="space-y-1 pt-1">
+                              <div className="h-1.5 rounded-full bg-current/15 overflow-hidden">
+                                <div
+                                  className="h-full transition-all duration-300"
+                                  style={{ width: `${updateProgressPct}%`, backgroundColor: effectiveAccent }}
+                                />
+                              </div>
+                              <div className="text-[10px] font-mono opacity-75">{updateStageLabel}</div>
+                            </div>
+                          )}
                         </div>
                       ) : (
                         <div className="p-3 rounded-xl border border-current/15 space-y-1.5">
@@ -2830,11 +3375,20 @@ export function LiveBrowserPreview({
 
   return (
     <div className="flex flex-col items-center">
-      <div className="w-full max-w-[388px] flex items-center justify-between mb-3">
+      <div className={`w-full flex items-center justify-between mb-3 ${isDesktopTarget ? 'max-w-[440px]' : 'max-w-[388px]'}`}>
         <div>
-          <h2 className="text-sm font-semibold text-[#0F172A]">Live Android Preview</h2>
+          <div className="flex items-center gap-1.5">
+            <h2 className="text-sm font-semibold text-[#0F172A]">
+              Live {platformTarget.platform === 'windows' ? 'Windows 7+' : platformTarget.platform === 'linux' ? 'Linux' : 'Android'} Preview
+            </h2>
+            {platformTarget.isBeta && (
+              <span className="text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded bg-[#FEF3C7] text-[#92400E] border border-[#FDE68A]">
+                Beta
+              </span>
+            )}
+          </div>
           <p className="text-xs text-[#64748B]">
-            Interactive Chromium shell reflecting active modules
+            {platformTarget.shortLabel} · Drag tabs &amp; create Tab Islands live
           </p>
         </div>
         <button

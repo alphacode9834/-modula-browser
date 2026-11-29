@@ -17,9 +17,14 @@ import type {
   ModuleId,
   SearchEngineId,
   SpeedDialShortcut,
+  TargetArch,
   TargetPlatform,
 } from '../types/browser.ts';
 import { generateAndroidProjectFiles } from './apkGenerator.ts';
+import {
+  getDefaultArchForPlatform,
+  isSupportedPlatformArch,
+} from './desktopGenerator.ts';
 
 export interface ToolchainStatus {
   canBuildApk: boolean;
@@ -149,12 +154,32 @@ export function sanitizeBuildConfig(raw: unknown): {
       ? (body.targetPlatform as TargetPlatform)
       : 'android';
 
+  let targetArch: TargetArch = getDefaultArchForPlatform(targetPlatform);
+  if (typeof body.targetArch === 'string' && body.targetArch.trim()) {
+    const requestedArch = body.targetArch.trim().toLowerCase();
+    if (targetPlatform === 'windows' && requestedArch === 'x86') {
+      return {
+        ok: false,
+        error:
+          '32-bit Windows (x86) is not supported. Windows builds require Windows 7 SP1 or higher (64-bit amd64 or arm64). Select Linux (Beta) for 32-bit x86.',
+      };
+    }
+    if (!isSupportedPlatformArch(targetPlatform, requestedArch)) {
+      return {
+        ok: false,
+        error: `Unsupported architecture "${requestedArch}" for platform "${targetPlatform}".`,
+      };
+    }
+    targetArch = requestedArch;
+  }
+
   return {
     ok: true,
     config: {
       appName,
       packageId,
       targetPlatform,
+      targetArch,
       searchEngine,
       enabledModules,
       themeMode,

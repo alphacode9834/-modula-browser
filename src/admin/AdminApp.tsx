@@ -123,6 +123,7 @@ export function AdminApp() {
   const [relVersion, setRelVersion] = useState('');
   const [relName, setRelName] = useState('');
   const [relSizeKb, setRelSizeKb] = useState('18.4');
+  const [relApkUrl, setRelApkUrl] = useState('https://alphacode9834.github.io/-modula-browser/');
   const [relHighlights, setRelHighlights] = useState('');
 
   // Extension publisher state
@@ -193,6 +194,7 @@ export function AdminApp() {
         setRelVersion(data.release.latestVersion);
         setRelName(data.release.releaseName);
         setRelSizeKb(String(data.release.sizeKb));
+        setRelApkUrl(data.release.apkUrl || 'https://alphacode9834.github.io/-modula-browser/');
         setRelHighlights(data.release.highlights.join('\n'));
         setSiteDraft(data.siteConfig);
       } catch (err) {
@@ -274,6 +276,7 @@ export function AdminApp() {
           releaseName: relName.trim(),
           sizeKb: Number(relSizeKb) || 18.4,
           publishedAt: new Date().toISOString().slice(0, 10),
+          apkUrl: relApkUrl.trim(),
           highlights,
         }),
       });
@@ -987,6 +990,22 @@ export function AdminApp() {
                     className="w-full px-3 py-2 rounded-lg border border-[#CBD5E1] font-mono text-sm tabular-nums"
                   />
                 </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-[#334155]">
+                  APK Download / Studio URL (for native Android updates)
+                </label>
+                <input
+                  type="url"
+                  value={relApkUrl}
+                  onChange={(e) => setRelApkUrl(e.target.value)}
+                  placeholder="https://alphacode9834.github.io/-modula-browser/"
+                  className="w-full px-3 py-2 rounded-lg border border-[#CBD5E1] font-mono text-xs"
+                />
+                <p className="text-[11px] text-[#64748B]">
+                  In-app OTA updates refresh all installed module &amp; extension scripts automatically. For native Android changes (new themes, bookmark storage, engine fixes), users tap <strong>Download Latest APK</strong> to install the new APK.
+                </p>
               </div>
 
               <div className="space-y-1.5">

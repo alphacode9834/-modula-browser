@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Code2, Gauge, Layers, Sliders, Smartphone } from 'lucide-react';
+import { Code2, Gauge, Layers, Monitor, Sliders, Smartphone, Terminal } from 'lucide-react';
 import { ApkCodePanel, type HostBuilderStatus } from './components/ApkCodePanel';
 import { BenchmarkPanel } from './components/BenchmarkPanel';
 import { CustomizePanel } from './components/CustomizePanel';
@@ -14,8 +14,22 @@ import {
   TimedSitePopup,
 } from './components/SitePromoSurfaces';
 import { DEFAULT_BROWSER_CONFIG, createEnabledMap } from './data/modules';
-import type { BrowserConfig, ModuleId, PresetId, StudioView } from './types/browser';
+import type {
+  BrowserConfig,
+  ModuleId,
+  PresetId,
+  StudioView,
+  TargetArch,
+  TargetPlatform,
+} from './types/browser';
 import { generateAndroidProjectFiles } from './utils/apkGenerator';
+import {
+  generateDesktopProjectFiles,
+  getDefaultArchForPlatform,
+  getExportArtifactFilename,
+  PLATFORM_TARGETS,
+  resolvePlatformTarget,
+} from './utils/desktopGenerator';
 import {
   applyPreset,
   calculateMetrics,
@@ -185,18 +199,24 @@ export default function App() {
 
   const validation = useMemo(() => validateConfig(config), [config]);
 
-  const apkFilename = useMemo(() => {
+  const currentTarget = useMemo(() => resolvePlatformTarget(config), [config]);
+  const isDesktopTarget = config.targetPlatform === 'windows' || config.targetPlatform === 'linux';
+
+  const apkFilename = useMemo(() => getExportArtifactFilename(config), [config]);
+
+  const zipFilename = useMemo(() => {
     const slug = (config.appName.trim() || 'modula')
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '');
-    return `${slug || 'modula'}.apk`;
-  }, [config.appName]);
-
-  const zipFilename = useMemo(
-    () => `${apkFilename.replace(/\.apk$/, '')}-android-apk-project.zip`,
-    [apkFilename]
-  );
+      .replace(/^-+|-+$/g, '') || 'modula';
+    if (config.targetPlatform === 'windows') {
+      return `${slug}-win-${currentTarget.arch}-desktop-project.zip`;
+    }
+    if (config.targetPlatform === 'linux') {
+      return `${slug}-linux-${currentTarget.arch}-beta-project.zip`;
+    }
+    return `${slug}-android-apk-project.zip`;
+  }, [config.appName, config.targetPlatform, currentTarget.arch]);
 
   const handleToggleModule = (id: ModuleId) => {
     setConfig((prev) => ({
@@ -243,16 +263,26 @@ export default function App() {
     setConfig((prev) => ({ ...prev, ...patch }));
   };
 
+  const handleSelectTargetPlatform = (platform: TargetPlatform, arch: TargetArch) => {
+    setConfig((prev) => ({
+      ...prev,
+      targetPlatform: platform,
+      targetArch: arch,
+    }));
+  };
+
   const handleExportZipFallback = () => {
     if (!validation.valid) {
       setActiveView('customize');
       setMobilePane('studio');
-      setExportNotice('Fix the app name or Android package ID before exporting.');
+      setExportNotice('Fix the app name or package ID before exporting.');
       window.setTimeout(() => setExportNotice(null), 3500);
       return;
     }
 
-    const files = generateAndroidProjectFiles(config);
+    const files = isDesktopTarget
+      ? generateDesktopProjectFiles(config)
+      : generateAndroidProjectFiles(config);
     const blob = createZipBlob(files);
 
     const url = URL.createObjectURL(blob);
@@ -266,7 +296,7 @@ export default function App() {
 
     setExportModalPhase('zip-ready');
     setExportModalOpen(true);
-    setExportNotice(`Downloaded ${zipFilename} (${metrics.enabledCount} active modules).`);
+    setExportNotice(`Downloaded ${zipFilename} (${currentTarget.shortLabel} · ${metrics.enabledCount} active modules).`);
     window.setTimeout(() => setExportNotice(null), 4500);
   };
 
@@ -366,8 +396,8 @@ export default function App() {
       return;
     }
 
-    // 1. If local Ubuntu server has Android SDK ready, compile directly on host
-    if (!isStandaloneHtml && builderStatus?.canBuildApk) {
+    // 1. If Android target and local Ubuntu server has Android SDK ready, compile directly on host
+    if (!isDesktopTarget && !isStandaloneHtml && builderStatus?.canBuildApk) {
       setBuildError(null);
       setLastBuildMs(null);
       setIsBuildingApk(true);
@@ -469,16 +499,79 @@ export default function App() {
 
       {/* Main Desktop 2-Column Workbench */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 pt-5 pb-24 lg:pb-12">
-        {/* Studio Page Heading */}
-        <div className="mb-4">
-          <h1 className="font-display text-2xl sm:text-[28px] font-bold tracking-tight text-[#0F172A] [text-wrap:balance]">
-            Build your modular Chromium browser
-          </h1>
-          <p className="text-sm text-[#475569] mt-1 max-w-2xl">
-            Toggle individual browser modules to balance maximum customizability against bare-metal speed, preview changes live, and build your signed{' '}
-            <code className="font-mono text-[#0F172A]">{apkFilename}</code>
-            {isPublicMode ? ' for Android.' : ' directly on your server or cloud builder.'}
-          </p>
+        {/* Studio Page Heading & Multi-Platform Target Strip */}
+        <div className="mb-4 flex flex-col xl:flex-row xl:items-end justify-between gap-4">
+          <div>
+            <h1 className="font-display text-2xl sm:text-[28px] font-bold tracking-tight text-[#0F172A] [text-wrap:balance]">
+              Build your modular Chromium browser
+            </h1>
+            <p className="text-sm text-[#475569] mt-1 max-w-2xl">
+              Toggle modules, group tabs into Tab Islands, drag to reorder, and build{' '}
+              <code className="font-mono text-[#0F172A]">{apkFilename}</code> for Android, Windows 7+ (64-bit), or Linux (Beta) with in-place updates.
+            </p>
+          </div>
+
+          {/* Crisp Target OS + Arch Quick Switcher */}
+          <div className="flex flex-wrap items-center gap-2 bg-white border border-[#E4E7EC] rounded-xl p-1.5 shadow-xs self-start xl:self-auto">
+            {(
+              [
+                { id: 'android' as TargetPlatform, label: 'Android', icon: Smartphone, beta: false },
+                { id: 'windows' as TargetPlatform, label: 'Windows 7+', icon: Monitor, beta: false },
+                { id: 'linux' as TargetPlatform, label: 'Linux', icon: Terminal, beta: true },
+              ]
+            ).map((os) => {
+              const Icon = os.icon;
+              const active = config.targetPlatform === os.id;
+              return (
+                <button
+                  key={os.id}
+                  type="button"
+                  data-testid={`studio-os-${os.id}`}
+                  onClick={() => handleSelectTargetPlatform(os.id, getDefaultArchForPlatform(os.id))}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                    active
+                      ? 'bg-[#0F172A] text-white shadow-xs'
+                      : 'text-[#475569] hover:text-[#0F172A] hover:bg-[#F8FAFC]'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{os.label}</span>
+                  {os.beta && (
+                    <span
+                      className={`text-[9px] font-bold uppercase px-1 py-0.25 rounded ${
+                        active ? 'bg-[#F59E0B] text-[#0F172A]' : 'bg-[#FEF3C7] text-[#92400E]'
+                      }`}
+                    >
+                      Beta
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+
+            {config.targetPlatform !== 'android' && (
+              <div className="flex items-center gap-1 pl-1.5 ml-0.5 border-l border-[#E4E7EC]">
+                {PLATFORM_TARGETS.filter((t) => t.platform === config.targetPlatform).map((t) => {
+                  const active = currentTarget.arch === t.arch;
+                  return (
+                    <button
+                      key={t.arch}
+                      type="button"
+                      data-testid={`studio-arch-${t.platform}-${t.arch}`}
+                      onClick={() => handleSelectTargetPlatform(t.platform, t.arch)}
+                      className={`px-2 py-1 rounded-md text-[11px] font-mono transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-[#2563EB] text-white font-semibold'
+                          : 'text-[#475569] hover:bg-[#F1F5F9]'
+                      }`}
+                    >
+                      {t.arch === 'x86' ? 'x86 (32-bit)' : t.arch.toUpperCase()}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Full-Width Live Performance Metrics Strip */}
@@ -537,6 +630,7 @@ export default function App() {
                 cloudBuilderUrl={cloudBuilderUrl}
                 isPublicMode={isPublicMode}
                 onUpdateCloudBuilderUrl={handleUpdateCloudBuilderUrl}
+                onSelectTargetPlatform={handleSelectTargetPlatform}
                 onBuildApkOnServer={handleBuildApkOnServer}
                 onExportZipFallback={handleExportZipFallback}
                 onOpenPhoneGuide={() => {
@@ -603,7 +697,7 @@ export default function App() {
               { id: 'modules', label: 'Modules', icon: Layers },
               { id: 'customize', label: 'Style', icon: Sliders },
               { id: 'benchmark', label: 'Speed', icon: Gauge },
-              { id: 'apk-code', label: 'APK', icon: Code2 },
+              { id: 'apk-code', label: 'Builds', icon: Code2 },
             ] as Array<{ id: StudioView; label: string; icon: typeof Layers }>
           ).map((item) => {
             const Icon = item.icon;

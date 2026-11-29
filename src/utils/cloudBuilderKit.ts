@@ -79,6 +79,12 @@ const ALLOWED_THEMES = new Set(['light', 'sepia', 'graphite', 'midnight', 'amole
 const ALLOWED_RADII = new Set(['sharp', 'balanced', 'pill']);
 const ALLOWED_DENSITIES = new Set(['compact', 'standard', 'comfortable']);
 const ALLOWED_SEARCH = new Set(['duckduckgo', 'google', 'brave', 'startpage', 'kagi']);
+const ALLOWED_PLATFORMS = new Set(['android', 'windows', 'linux']);
+const ALLOWED_ARCHES_BY_PLATFORM = {
+  android: new Set(['universal']),
+  windows: new Set(['amd64', 'arm64']),
+  linux: new Set(['amd64', 'arm64', 'x86']),
+};
 const ALLOWED_EXT_CATEGORIES = new Set(['privacy', 'reading', 'media', 'utility', 'developer']);
 const ALLOWED_PLACEMENTS = new Set(['header-strip', 'sidebar-card', 'footer-banner']);
 const MODULE_IDS = ${ALL_MODULE_IDS_JS};
@@ -500,12 +506,31 @@ function sanitizeConfig(raw) {
     }
   }
 
+  const targetPlatform = ALLOWED_PLATFORMS.has(raw.targetPlatform) ? raw.targetPlatform : 'android';
+  const defaultArch = targetPlatform === 'android' ? 'universal' : 'amd64';
+  let targetArch = defaultArch;
+  if (typeof raw.targetArch === 'string' && raw.targetArch.trim()) {
+    const reqArch = raw.targetArch.trim().toLowerCase();
+    if (targetPlatform === 'windows' && reqArch === 'x86') {
+      return {
+        ok: false,
+        error: '32-bit Windows (x86) is not supported. Windows requires Windows 7 SP1+ (64-bit amd64 or arm64). Use Linux (Beta) for 32-bit x86.',
+      };
+    }
+    if (!ALLOWED_ARCHES_BY_PLATFORM[targetPlatform].has(reqArch)) {
+      return { ok: false, error: \`Unsupported architecture "\${reqArch}" for \${targetPlatform}.\` };
+    }
+    targetArch = reqArch;
+  }
+
   const rawFont = typeof raw.fontScale === 'number' ? Math.round(raw.fontScale) : 100;
   return {
     ok: true,
     config: {
       appName,
       packageId,
+      targetPlatform,
+      targetArch,
       searchEngine: ALLOWED_SEARCH.has(raw.searchEngine) ? raw.searchEngine : 'duckduckgo',
       themeMode: ALLOWED_THEMES.has(raw.themeMode) ? raw.themeMode : 'graphite',
       accentColor: typeof raw.accentColor === 'string' && HEX_COLOR_RE.test(raw.accentColor) ? raw.accentColor : '#2563EB',
@@ -737,6 +762,7 @@ export default {
           return jsonResponse({ error: 'Add at least one highlight.' }, 400, request, env, true);
         }
         const current = await loadLiveRegistry(env, true);
+        const apkUrl = sanitizeSafeUrl(body?.apkUrl);
         const nextRelease = {
           baseVersion: typeof body?.baseVersion === 'string' && /^\\d+\\.\\d+\\.\\d+$/.test(body.baseVersion.trim()) ? body.baseVersion.trim() : '2.0.0',
           latestVersion,
@@ -744,6 +770,7 @@ export default {
           sizeKb: Number(Math.min(5000, Math.max(1, Number(body?.sizeKb) || 18.4)).toFixed(1)),
           publishedAt: new Date().toISOString().slice(0, 10),
           highlights,
+          ...(apkUrl ? { apkUrl } : {}),
         };
         try {
           const saved = await saveLiveRegistry(
@@ -935,17 +962,24 @@ export default {
       };
       const configB64 = toBase64Utf8(JSON.stringify(configWithRegistry));
       const branch = (env.GITHUB_BRANCH || 'main').trim();
-
-      const dispatchRes = await ghFetch(env, '/actions/workflows/build-custom-apk.yml/dispatches', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ref: branch,
-          inputs: {
+      const isDesktop = parsed.config.targetPlatform === 'windows' || parsed.config.targetPlatform === 'linux';
+      const workflowFile = isDesktop ? 'build-desktop.yml' : 'build-custom-apk.yml';
+      const inputs = isDesktop
+        ? {
             build_id: buildId,
             config_b64: configB64,
-          },
-        }),
+            target_platform: parsed.config.targetPlatform,
+            target_arch: parsed.config.targetArch,
+          }
+        : {
+            build_id: buildId,
+            config_b64: configB64,
+          };
+
+      const dispatchRes = await ghFetch(env, \`/actions/workflows/\${workflowFile}/dispatches\`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ref: branch, inputs }),
       });
 
       if (!dispatchRes.ok) {
@@ -958,8 +992,27 @@ export default {
         );
       }
 
-      return jsonResponse({ buildId, status: 'queued' }, 202, request, env);
+      return jsonResponse(
+        {
+          buildId,
+          status: 'queued',
+          targetPlatform: parsed.config.targetPlatform,
+          targetArch: parsed.config.targetArch,
+        },
+        202,
+        request,
+        env
+      );
     }
+
+    const findBuildAsset = (rel) => {
+      if (!Array.isArray(rel?.assets)) return null;
+      return (
+        rel.assets.find((a) => typeof a.name === 'string' && a.name.endsWith('.apk')) ||
+        rel.assets.find((a) => typeof a.name === 'string' && (a.name.endsWith('.zip') || a.name.endsWith('.tar.gz') || a.name.endsWith('.exe') || a.name.endsWith('.AppImage'))) ||
+        null
+      );
+    };
 
     const statusMatch = url.pathname.match(/^\\/status\\/([a-z0-9]+)$/);
     if (request.method === 'GET' && statusMatch) {
@@ -971,17 +1024,16 @@ export default {
       const relRes = await ghFetch(env, \`/releases/tags/build-\${buildId}\`);
       if (relRes.ok) {
         const rel = await relRes.json();
-        const apkAsset = Array.isArray(rel.assets)
-          ? rel.assets.find((a) => typeof a.name === 'string' && a.name.endsWith('.apk'))
-          : null;
-        if (apkAsset) {
+        const buildAsset = findBuildAsset(rel);
+        if (buildAsset) {
           return jsonResponse(
             {
               buildId,
               status: 'completed',
               conclusion: 'success',
               downloadReady: true,
-              apkName: apkAsset.name,
+              apkName: buildAsset.name,
+              assetName: buildAsset.name,
             },
             200,
             request,
@@ -990,10 +1042,7 @@ export default {
         }
       }
 
-      const runsRes = await ghFetch(
-        env,
-        '/actions/workflows/build-custom-apk.yml/runs?event=workflow_dispatch&per_page=15'
-      );
+      const runsRes = await ghFetch(env, '/actions/runs?event=workflow_dispatch&per_page=20');
       if (!runsRes.ok) {
         return jsonResponse({ buildId, status: 'queued', downloadReady: false }, 200, request, env);
       }
@@ -1016,7 +1065,7 @@ export default {
             status: 'failed',
             conclusion: matched.conclusion || 'failure',
             downloadReady: false,
-            error: \`Cloud APK build ended with status: \${matched.conclusion || 'failure'}\`,
+            error: \`Cloud build ended with status: \${matched.conclusion || 'failure'}\`,
           },
           200,
           request,
@@ -1046,33 +1095,77 @@ export default {
 
       const relRes = await ghFetch(env, \`/releases/tags/build-\${buildId}\`);
       if (!relRes.ok) {
-        return jsonResponse({ error: 'APK is not ready yet.' }, 404, request, env);
+        return jsonResponse({ error: 'Build artifact is not ready yet.' }, 404, request, env);
       }
       const rel = await relRes.json();
-      const apkAsset = Array.isArray(rel.assets)
-        ? rel.assets.find((a) => typeof a.name === 'string' && a.name.endsWith('.apk'))
-        : null;
+      const buildAsset = findBuildAsset(rel);
 
-      if (!apkAsset || !apkAsset.url) {
-        return jsonResponse({ error: 'APK file not found in release.' }, 404, request, env);
+      if (!buildAsset || !buildAsset.url) {
+        return jsonResponse({ error: 'Build artifact not found in release.' }, 404, request, env);
       }
 
-      const assetRes = await ghFetch(env, apkAsset.url, {
+      const assetRes = await ghFetch(env, buildAsset.url, {
         headers: { Accept: 'application/octet-stream' },
         redirect: 'follow',
       });
 
       if (!assetRes.ok) {
-        return jsonResponse({ error: 'Failed to stream APK asset.' }, 502, request, env);
+        return jsonResponse({ error: 'Failed to stream build asset.' }, 502, request, env);
       }
 
-      const safeFilename = apkAsset.name.replace(/[^a-zA-Z0-9._-]/g, '');
+      const safeFilename = buildAsset.name.replace(/[^a-zA-Z0-9._-]/g, '') || 'modula.apk';
+      const contentType = safeFilename.endsWith('.apk')
+        ? 'application/vnd.android.package-archive'
+        : safeFilename.endsWith('.zip')
+          ? 'application/zip'
+          : safeFilename.endsWith('.tar.gz')
+            ? 'application/gzip'
+            : 'application/octet-stream';
+      return new Response(assetRes.body, {
+        status: 200,
+        headers: {
+          'Content-Type': contentType,
+          'Content-Disposition': \`attachment; filename="\${safeFilename}"\`,
+          'X-Modula-Apk-Name': safeFilename,
+          ...corsHeaders(request, env),
+        },
+      });
+    }
+
+    // Stream latest compiled signed Android APK for direct in-place Android upgrades
+    if (request.method === 'GET' && url.pathname === '/latest-apk') {
+      const relsRes = await ghFetch(env, '/releases?per_page=15');
+      if (!relsRes.ok) {
+        return jsonResponse({ error: 'No APK releases available yet.' }, 404, request, env);
+      }
+      const rels = await relsRes.json();
+      let latestApk = null;
+      for (const rel of Array.isArray(rels) ? rels : []) {
+        const asset = Array.isArray(rel.assets)
+          ? rel.assets.find((a) => typeof a.name === 'string' && a.name.endsWith('.apk') && a.url)
+          : null;
+        if (asset) {
+          latestApk = asset;
+          break;
+        }
+      }
+      if (!latestApk) {
+        return jsonResponse({ error: 'No signed APK build found yet.' }, 404, request, env);
+      }
+      const assetRes = await ghFetch(env, latestApk.url, {
+        headers: { Accept: 'application/octet-stream' },
+        redirect: 'follow',
+      });
+      if (!assetRes.ok) {
+        return jsonResponse({ error: 'Failed to stream latest APK.' }, 502, request, env);
+      }
+      const safeFilename = latestApk.name.replace(/[^a-zA-Z0-9._-]/g, '') || 'modula.apk';
       return new Response(assetRes.body, {
         status: 200,
         headers: {
           'Content-Type': 'application/vnd.android.package-archive',
-          'Content-Disposition': \`attachment; filename="\${safeFilename || 'modula.apk'}"\`,
-          'X-Modula-Apk-Name': safeFilename || 'modula.apk',
+          'Content-Disposition': \`attachment; filename="\${safeFilename}"\`,
+          'X-Modula-Apk-Name': safeFilename,
           ...corsHeaders(request, env),
         },
       });
@@ -1133,27 +1226,44 @@ jobs:
         run: |
           node scripts/generate-project.mjs
 
-      - name: Prepare APK release signing keystore
+      - name: Restore persistent signing keystore cache (enables in-place Android updates)
+        uses: actions/cache@v4
+        with:
+          path: ~/.modula-signing
+          key: modula-signing-keystore-v1
+
+      - name: Prepare persistent APK signing keystore & monotonic versionCode
         env:
           KEYSTORE_B64: \${{ secrets.MODULA_KEYSTORE_BASE64 }}
           KEYSTORE_PASS: \${{ secrets.MODULA_KEYSTORE_PASSWORD }}
           KEY_ALIAS: \${{ secrets.MODULA_KEY_ALIAS }}
         run: |
+          mkdir -p "$HOME/.modula-signing"
+          VER_CODE=$(( $(date +%s) / 60 ))
+          echo "MODULA_VERSION_CODE=$VER_CODE" >> "$GITHUB_ENV"
           if [ -n "$KEYSTORE_B64" ]; then
             echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/modula-release.jks"
             echo "MODULA_KEYSTORE_PATH=$RUNNER_TEMP/modula-release.jks" >> "$GITHUB_ENV"
             echo "MODULA_KEYSTORE_PASSWORD=\${KEYSTORE_PASS:-modula123}" >> "$GITHUB_ENV"
             echo "MODULA_KEY_ALIAS=\${KEY_ALIAS:-modula}" >> "$GITHUB_ENV"
             echo "MODULA_KEY_PASSWORD=\${KEYSTORE_PASS:-modula123}" >> "$GITHUB_ENV"
+          elif [ -f "$HOME/.modula-signing/modula-release.jks" ] && [ -f "$HOME/.modula-signing/.keystore-pass" ]; then
+            SAVED_PASS="$(cat "$HOME/.modula-signing/.keystore-pass")"
+            echo "MODULA_KEYSTORE_PATH=$HOME/.modula-signing/modula-release.jks" >> "$GITHUB_ENV"
+            echo "MODULA_KEYSTORE_PASSWORD=$SAVED_PASS" >> "$GITHUB_ENV"
+            echo "MODULA_KEY_ALIAS=modula" >> "$GITHUB_ENV"
+            echo "MODULA_KEY_PASSWORD=$SAVED_PASS" >> "$GITHUB_ENV"
           else
             RAND_PASS="$(openssl rand -hex 16)"
+            printf "%s" "$RAND_PASS" > "$HOME/.modula-signing/.keystore-pass"
+            chmod 600 "$HOME/.modula-signing/.keystore-pass"
             keytool -genkeypair -noprompt \\
-              -keystore "$RUNNER_TEMP/modula-release.jks" \\
+              -keystore "$HOME/.modula-signing/modula-release.jks" \\
               -alias modula \\
               -keyalg RSA -keysize 2048 -validity 10000 \\
               -storepass "$RAND_PASS" -keypass "$RAND_PASS" \\
               -dname "CN=Modula Browser, OU=Mobile, O=Modula, C=US"
-            echo "MODULA_KEYSTORE_PATH=$RUNNER_TEMP/modula-release.jks" >> "$GITHUB_ENV"
+            echo "MODULA_KEYSTORE_PATH=$HOME/.modula-signing/modula-release.jks" >> "$GITHUB_ENV"
             echo "MODULA_KEYSTORE_PASSWORD=$RAND_PASS" >> "$GITHUB_ENV"
             echo "MODULA_KEY_ALIAS=modula" >> "$GITHUB_ENV"
             echo "MODULA_KEY_PASSWORD=$RAND_PASS" >> "$GITHUB_ENV"
@@ -1381,8 +1491,8 @@ android {
         applicationId = "\${pkg}"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.0.0"
+        versionCode = System.getenv("MODULA_VERSION_CODE")?.toIntOrNull() ?: 4
+        versionName = "2.2.0"
 
 \${buildConfigFlags}
         buildConfigField("int", "ACTIVE_MODULE_COUNT", "\${activeCount}")
@@ -1446,6 +1556,7 @@ dependencies {
   await writeConfined(outDir, 'app/src/main/AndroidManifest.xml', \`<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
@@ -1456,6 +1567,15 @@ dependencies {
         android:hardwareAccelerated="true">
         <meta-data android:name="android.webkit.WebView.MetricsOptOut" android:value="true" />
         <meta-data android:name="android.webkit.WebView.EnableSafeBrowsing" android:value="true" />
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="\${pkg}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -1475,6 +1595,13 @@ dependencies {
         </activity>
     </application>
 </manifest>
+\`);
+
+  await writeConfined(outDir, 'app/src/main/res/xml/file_paths.xml', \`<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="apk_updates" path="." />
+    <external-files-path name="downloads" path="Download/" />
+</paths>
 \`);
 
   // Custom Modula Launcher Icon & Lean On-Device Raw JSON Seeds (only enabled modules; 0 bundled extensions)
@@ -1564,6 +1691,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -1573,6 +1701,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -1586,7 +1715,22 @@ class MainActivity : AppCompatActivity() {
         var title: String = "New Tab",
         var url: String = START_URL,
         var frozen: Boolean = false,
+        var pinned: Boolean = false,
+        var islandId: String? = null,
         val blockedCount: AtomicInteger = AtomicInteger(0)
+    )
+
+    private data class TabIsland(
+        val id: String,
+        var name: String,
+        var colorHex: String,
+        var collapsed: Boolean = false
+    )
+
+    private data class ClosedTabRecord(
+        val title: String,
+        val url: String,
+        val islandId: String?
     )
 
     private data class DownloadEntry(
@@ -1604,9 +1748,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var prefs: SharedPreferences
 
     private val tabs = mutableListOf<BrowserTab>()
+    private val islands = mutableListOf<TabIsland>()
+    private val recentlyClosedTabs = ArrayDeque<ClosedTabRecord>()
+    private val islandColors = listOf("#2563EB", "#059669", "#D97706", "#7C3AED", "#DC2626", "#0891B2")
     private val downloads = mutableListOf<DownloadEntry>()
     private var activeTabIndex = 0
     private var nextTabId = 1L
+    private var nextIslandId = 1
+    private var installingNativeApk = false
+    private var nativeUpdateProgress = ""
 
     private var desktopModeActive = false
     private var readerModeActive = false
@@ -1692,6 +1842,49 @@ class MainActivity : AppCompatActivity() {
     private fun installedModulesFile(): File = File(filesDir, "modula_installed_modules.json")
 
     private fun installedExtensionsFile(): File = File(filesDir, "modula_installed_extensions.json")
+
+    private fun historyFile(): File = File(filesDir, "modula_history.json")
+
+    private fun loadHistory(): JSONArray {
+        return try {
+            val f = historyFile()
+            if (f.exists()) JSONArray(f.readText(Charsets.UTF_8)) else JSONArray()
+        } catch (_: Exception) {
+            JSONArray()
+        }
+    }
+
+    private fun recordHistory(title: String, url: String) {
+        if (url.isBlank() || url == START_URL) return
+        try {
+            val current = loadHistory()
+            val next = JSONArray()
+            next.put(JSONObject().apply {
+                put("title", title.ifBlank { url }.take(64))
+                put("url", url)
+                put("visitedAt", System.currentTimeMillis())
+            })
+            var count = 1
+            for (i in 0 until current.length()) {
+                if (count >= 60) break
+                val item = current.optJSONObject(i) ?: continue
+                if (item.optString("url") == url) continue
+                next.put(item)
+                count++
+            }
+            historyFile().writeText(next.toString(), Charsets.UTF_8)
+        } catch (_: Exception) {
+            // Ignore history write error
+        }
+    }
+
+    private fun clearHistory() {
+        try {
+            historyFile().writeText("[]", Charsets.UTF_8)
+        } catch (_: Exception) {
+            // Ignore
+        }
+    }
 
     private fun loadModules(): JSONArray {
         cachedInstalledModules?.let { return it }
@@ -2050,16 +2243,138 @@ class MainActivity : AppCompatActivity() {
         renderSettingsUi()
         Thread {
             val rel = httpGetJson("/registry/browser-update")
+            var refreshedMods = 0
+            var refreshedExts = 0
+            // Re-download latest JS payloads for every installed module & extension without wiping user data
+            val currentMods = loadModules()
+            val nextMods = JSONArray()
+            for (i in 0 until currentMods.length()) {
+                val m = currentMods.optJSONObject(i) ?: continue
+                val mid = m.optString("id")
+                val pkg = if (mid.isNotBlank()) httpGetJson("/registry/modules/" + Uri.encode(mid)) else null
+                if (pkg != null) {
+                    nextMods.put(pkg)
+                    refreshedMods++
+                } else {
+                    nextMods.put(m)
+                }
+            }
+            val currentExts = loadExtensions()
+            val nextExts = JSONArray()
+            for (i in 0 until currentExts.length()) {
+                val ext = currentExts.optJSONObject(i) ?: continue
+                val eid = ext.optString("id")
+                val cwsId = ext.optString("chromeStoreId")
+                val endpoint = if (cwsId.isNotBlank()) "/registry/chrome-ext/" + Uri.encode(cwsId) else "/registry/extensions/" + Uri.encode(eid)
+                val pkg = if (eid.isNotBlank()) httpGetJson(endpoint) else null
+                if (pkg != null) {
+                    pkg.put("enabled", ext.optBoolean("enabled", true))
+                    nextExts.put(pkg)
+                    refreshedExts++
+                } else {
+                    nextExts.put(ext)
+                }
+            }
             runOnUiThread {
                 applyingBrowserUpdate = false
-                val targetVersion = rel?.optString("latestVersion", "2.1.0") ?: "2.1.0"
-                val relName = rel?.optString("releaseName", "Aurora UI Overhaul") ?: "Aurora UI Overhaul"
+                if (refreshedMods > 0) saveModules(nextMods)
+                if (refreshedExts > 0) saveExtensions(nextExts)
+                val targetVersion = rel?.optString("latestVersion", "2.2.0") ?: "2.2.0"
+                val relName = rel?.optString("releaseName", "Modula 2.2") ?: "Modula 2.2"
                 prefs.edit()
                     .putString("browser_ui_version", targetVersion)
                     .putString("reopen_settings_tab", "updates")
-                    .apply()
-                Toast.makeText(this, "Updated to Modula v" + targetVersion + " (" + relName + ")", Toast.LENGTH_LONG).show()
+                    .commit()
+                Toast.makeText(
+                    this,
+                    "Updated to v" + targetVersion + " (" + relName + ") — synced " + refreshedMods + " modules & " + refreshedExts + " extensions",
+                    Toast.LENGTH_LONG
+                ).show()
                 recreate()
+            }
+        }.start()
+    }
+
+    private fun downloadAndInstallNativeApkUpdate(explicitApkUrl: String) {
+        if (installingNativeApk) return
+        val base = BuildConfig.REGISTRY_BASE_URL.trim().trimEnd('/')
+        val targetUrl = when {
+            explicitApkUrl.endsWith(".apk", ignoreCase = true) -> explicitApkUrl
+            base.startsWith("https://") || base.startsWith("http://") -> base + "/latest-apk"
+            else -> explicitApkUrl
+        }
+        if (!targetUrl.startsWith("https://") && !targetUrl.startsWith("http://")) {
+            Toast.makeText(this, "No update server URL configured.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        installingNativeApk = true
+        nativeUpdateProgress = "Downloading signed update APK..."
+        renderSettingsUi()
+        Thread {
+            try {
+                val conn = URL(targetUrl).openConnection() as HttpURLConnection
+                conn.instanceFollowRedirects = true
+                conn.connectTimeout = 15000
+                conn.readTimeout = 60000
+                conn.requestMethod = "GET"
+                val status = conn.responseCode
+                if (status !in 200..299) {
+                    throw Exception("Server returned HTTP " + status)
+                }
+                val totalBytes = conn.contentLengthLong
+                val outFile = File(cacheDir, "modula-update.apk")
+                if (outFile.exists()) outFile.delete()
+                var downloaded = 0L
+                var lastPct = -1
+                conn.inputStream.use { input ->
+                    FileOutputStream(outFile).use { output ->
+                        val buf = ByteArray(16384)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            output.write(buf, 0, read)
+                            downloaded += read
+                            if (totalBytes > 0) {
+                                val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                                if (pct != lastPct && (pct % 10 == 0 || pct == 100)) {
+                                    lastPct = pct
+                                    runOnUiThread {
+                                        nativeUpdateProgress = "Downloading update APK (" + pct + "%)..."
+                                        renderSettingsUi()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                conn.disconnect()
+                // Validate APK ZIP header (PK\x03\x04) before launching native Android in-place updater
+                val header = ByteArray(4)
+                outFile.inputStream().use { it.read(header) }
+                val validApk = header[0].toInt() == 0x50 && header[1].toInt() == 0x4B && header[2].toInt() == 0x03 && header[3].toInt() == 0x04
+                if (!validApk) {
+                    outFile.delete()
+                    throw Exception("Downloaded file is not a valid APK package.")
+                }
+                val apkUri = FileProvider.getUriForFile(this, packageName + ".fileprovider", outFile)
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(apkUri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runOnUiThread {
+                    installingNativeApk = false
+                    nativeUpdateProgress = "Update APK ready — tap Update in Android installer (all bookmarks & settings stay intact)."
+                    renderSettingsUi()
+                    startActivity(installIntent)
+                }
+            } catch (err: Exception) {
+                runOnUiThread {
+                    installingNativeApk = false
+                    nativeUpdateProgress = "In-place APK update failed: " + (err.message ?: "Unknown error")
+                    renderSettingsUi()
+                    Toast.makeText(this, nativeUpdateProgress, Toast.LENGTH_LONG).show()
+                }
             }
         }.start()
     }
@@ -3633,15 +3948,76 @@ class MainActivity : AppCompatActivity() {
 
     private fun closeTab(index: Int) {
         if (index !in tabs.indices) return
+        if (tabs[index].pinned) {
+            Toast.makeText(this, "Unpin tab before closing", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val removed = tabs[index]
+        if (removed.url != START_URL) {
+            recentlyClosedTabs.addFirst(ClosedTabRecord(removed.title, removed.url, removed.islandId))
+            while (recentlyClosedTabs.size > 15) recentlyClosedTabs.removeLast()
+        }
         if (tabs.size == 1) {
             loadStartPage(tabs[0])
             return
         }
-        val removed = tabs.removeAt(index)
+        tabs.removeAt(index)
         webContainer.removeView(removed.webView)
         removed.webView.destroy()
         val nextIdx = if (activeTabIndex >= tabs.size) tabs.size - 1 else activeTabIndex
         switchToTab(nextIdx)
+    }
+
+    private fun reopenLastClosedTab() {
+        val last = recentlyClosedTabs.removeFirstOrNull()
+        if (last == null) {
+            Toast.makeText(this, "No recently closed tabs", Toast.LENGTH_SHORT).show()
+            return
+        }
+        openNewTab(last.url)
+        currentTab()?.islandId = last.islandId
+        refreshTabUi()
+    }
+
+    private fun moveTab(fromIdx: Int, toIdx: Int) {
+        if (fromIdx !in tabs.indices || toIdx !in tabs.indices || fromIdx == toIdx) return
+        val activeTab = currentTab()
+        val moved = tabs.removeAt(fromIdx)
+        tabs.add(toIdx, moved)
+        activeTabIndex = tabs.indexOfFirst { it.id == activeTab?.id }.coerceAtLeast(0)
+        refreshTabUi()
+    }
+
+    private fun togglePinTab(index: Int) {
+        val tab = tabs.getOrNull(index) ?: return
+        tab.pinned = !tab.pinned
+        refreshTabUi()
+    }
+
+    private fun createIslandForTab(index: Int) {
+        val tab = tabs.getOrNull(index) ?: return
+        if (tab.islandId != null) {
+            tab.islandId = null
+            refreshTabUi()
+            return
+        }
+        val colorHex = islandColors[(nextIslandId - 1) % islandColors.size]
+        val island = TabIsland(
+            id = "isl-" + nextIslandId,
+            name = "Island " + nextIslandId,
+            colorHex = colorHex,
+            collapsed = false
+        )
+        nextIslandId++
+        islands.add(island)
+        tab.islandId = island.id
+        refreshTabUi()
+    }
+
+    private fun toggleIslandCollapse(islandId: String) {
+        val isl = islands.find { it.id == islandId } ?: return
+        isl.collapsed = !isl.collapsed
+        refreshTabUi()
     }
 
     private fun currentTab(): BrowserTab? = tabs.getOrNull(activeTabIndex)
@@ -3671,6 +4047,7 @@ class MainActivity : AppCompatActivity() {
         }
         tab.url = target
         tab.blockedCount.set(0)
+        recordHistory(tab.title, target)
         tab.webView.loadUrl(target)
         updateAddressDisplay(tab)
     }
@@ -3688,21 +4065,51 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshTabUi() {
         tabCountBtn?.text = tabs.size.toString()
-        tabTrayHeader?.text = "Open Tabs (" + tabs.size + ")"
+        tabTrayHeader?.text = "Open Tabs (" + tabs.size + ") · Islands (" + islands.size + ")"
 
         tabStripContainer?.let { strip ->
             strip.removeAllViews()
+            val renderedIslands = mutableSetOf<String>()
             tabs.forEachIndexed { idx, tab ->
+                val islId = tab.islandId
+                val island = if (islId != null) islands.find { it.id == islId } else null
+                if (island != null && !renderedIslands.contains(island.id)) {
+                    renderedIslands.add(island.id)
+                    val islColor = try { Color.parseColor(island.colorHex) } catch (_: Exception) { accentColor }
+                    val islCount = tabs.count { it.islandId == island.id }
+                    val islPill = TextView(this).apply {
+                        text = island.name + " (" + islCount + ")" + if (island.collapsed) " +" else ""
+                        setTextColor(Color.WHITE)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        setTypeface(null, Typeface.BOLD)
+                        background = roundedBox(islColor, islColor, 99f, 1f)
+                        setPadding(dp(9f), dp(4f), dp(9f), dp(4f))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { marginEnd = dp(5f) }
+                        setOnClickListener { toggleIslandCollapse(island.id) }
+                    }
+                    strip.addView(islPill)
+                }
+                if (island != null && island.collapsed && idx != activeTabIndex) {
+                    return@forEachIndexed
+                }
                 val isCurrent = idx == activeTabIndex
+                val islBorder = if (island != null) {
+                    try { Color.parseColor(island.colorHex) } catch (_: Exception) { accentColor }
+                } else {
+                    if (isCurrent) (if (isAuroraUi) accentColor else inputBorderColor) else Color.TRANSPARENT
+                }
                 val chip = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     val chipRadius = if (isAuroraUi) 99f else 8f
                     background = roundedBox(
                         if (isCurrent) inputBgColor else Color.TRANSPARENT,
-                        if (isCurrent) (if (isAuroraUi) accentColor else inputBorderColor) else Color.TRANSPARENT,
+                        islBorder,
                         chipRadius,
-                        1f
+                        if (island != null) 1.5f else 1f
                     )
                     setPadding(dp(if (isAuroraUi) 12f else 10f), dp(5f), dp(8f), dp(5f))
                     layoutParams = LinearLayout.LayoutParams(
@@ -3711,7 +4118,7 @@ class MainActivity : AppCompatActivity() {
                     ).apply { marginEnd = dp(6f) }
                 }
                 val titleView = TextView(this).apply {
-                    text = tab.title
+                    text = (if (tab.pinned) "[PIN] " else "") + tab.title
                     setTextColor(if (isCurrent) chromeTextColor else chromeMutedColor)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     if (isCurrent) setTypeface(null, Typeface.BOLD)
@@ -3720,20 +4127,26 @@ class MainActivity : AppCompatActivity() {
                     ellipsize = TextUtils.TruncateAt.END
                     setOnClickListener { switchToTab(idx) }
                 }
-                val closeView = TextView(this).apply {
-                    text = " x"
-                    setTextColor(chromeMutedColor)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    typeface = Typeface.MONOSPACE
-                    setPadding(dp(5f), 0, dp(2f), 0)
-                    setOnClickListener { closeTab(idx) }
-                }
                 chip.addView(titleView)
-                chip.addView(closeView)
+                if (!tab.pinned) {
+                    val closeView = TextView(this).apply {
+                        text = " x"
+                        setTextColor(chromeMutedColor)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        typeface = Typeface.MONOSPACE
+                        setPadding(dp(5f), 0, dp(2f), 0)
+                        setOnClickListener { closeTab(idx) }
+                    }
+                    chip.addView(closeView)
+                }
                 strip.addView(chip)
             }
             val addBtn = makeIconBtn("+", chromeTextColor, 16f) { openNewTab(START_URL) }
             strip.addView(addBtn)
+            if (recentlyClosedTabs.isNotEmpty()) {
+                val reopenBtn = makeIconBtn("Undo", accentColor, 11f) { reopenLastClosedTab() }
+                strip.addView(reopenBtn)
+            }
         }
 
         if (tabTrayVisible) {
@@ -3744,22 +4157,38 @@ class MainActivity : AppCompatActivity() {
     private fun refreshTabTrayList() {
         val list = tabTrayList ?: return
         list.removeAllViews()
+        if (recentlyClosedTabs.isNotEmpty()) {
+            val undoBtn = makeSmallButton("Reopen Closed Tab (" + recentlyClosedTabs.size + ")", false) {
+                reopenLastClosedTab()
+            }
+            undoBtn.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8f)
+            }
+            list.addView(undoBtn)
+        }
         tabs.forEachIndexed { idx, tab ->
             val isCurrent = idx == activeTabIndex
+            val island = islands.find { it.id == tab.islandId }
+            val borderColor = if (island != null) {
+                try { Color.parseColor(island.colorHex) } catch (_: Exception) { accentColor }
+            } else if (isCurrent) accentColor else chromeBorderColor
             val card = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+                orientation = LinearLayout.VERTICAL
                 background = roundedBox(
                     if (isCurrent) inputBgColor else Color.TRANSPARENT,
-                    if (isCurrent) accentColor else chromeBorderColor,
+                    borderColor,
                     10f,
-                    1f
+                    if (island != null) 1.5f else 1f
                 )
-                setPadding(dp(12f), dp(10f), dp(8f), dp(10f))
+                setPadding(dp(12f), dp(10f), dp(10f), dp(8f))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = dp(8f) }
+            }
+            val topRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
             }
             val textCol = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -3769,8 +4198,9 @@ class MainActivity : AppCompatActivity() {
                     toggleTabTray(forceClose = true)
                 }
             }
+            val prefix = (if (tab.pinned) "[PIN] " else "") + (if (island != null) "[" + island.name + "] " else "")
             textCol.addView(TextView(this).apply {
-                text = tab.title
+                text = prefix + tab.title
                 setTextColor(chromeTextColor)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 setTypeface(null, Typeface.BOLD)
@@ -3785,8 +4215,41 @@ class MainActivity : AppCompatActivity() {
                 setSingleLine(true)
                 ellipsize = TextUtils.TruncateAt.END
             })
-            card.addView(textCol)
-            card.addView(makeIconBtn("Close", chromeMutedColor, 11f) { closeTab(idx) })
+            topRow.addView(textCol)
+            if (!tab.pinned) {
+                topRow.addView(makeIconBtn("Close", chromeMutedColor, 11f) { closeTab(idx) })
+            }
+            card.addView(topRow)
+
+            val actionsRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(6f), 0, 0)
+            }
+            actionsRow.addView(makeSmallButton(if (tab.pinned) "Unpin" else "Pin", tab.pinned) {
+                togglePinTab(idx)
+            })
+            actionsRow.addView(makeSmallButton(if (island != null) "Ungroup" else "+ Island", island != null) {
+                createIslandForTab(idx)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = dp(6f)
+                }
+            })
+            if (idx > 0) {
+                actionsRow.addView(makeSmallButton("< Move", false) { moveTab(idx, idx - 1) }.apply {
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = dp(6f)
+                    }
+                })
+            }
+            if (idx < tabs.size - 1) {
+                actionsRow.addView(makeSmallButton("Move >", false) { moveTab(idx, idx + 1) }.apply {
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = dp(6f)
+                    }
+                })
+            }
+            card.addView(actionsRow)
             list.addView(card)
         }
     }
@@ -4052,6 +4515,7 @@ class MainActivity : AppCompatActivity() {
             Pair("modules", "Modules (" + countInstalledModules() + "/60)"),
             Pair("store", "Ext Store (" + loadExtensions().length() + ")"),
             Pair("bookmarks", "Bookmarks"),
+            Pair("history", "History"),
             Pair("updates", if (hasBrowserUpdate) "Updates (1)" else "Updates")
         )
         tabSpecs.forEach { (id, label) ->
@@ -4087,7 +4551,66 @@ class MainActivity : AppCompatActivity() {
             "modules" -> renderModulesSettings(content)
             "store" -> renderExtensionsSettings(content)
             "bookmarks" -> renderBookmarksSettings(content)
+            "history" -> renderHistorySettings(content)
             else -> renderUpdatesSettings(content)
+        }
+    }
+
+    private fun renderHistorySettings(content: LinearLayout) {
+        val hist = loadHistory()
+        addSectionHeading(content, "Browsing History (" + hist.length() + ")")
+        if (hist.length() > 0) {
+            val clearBtn = makeSmallButton("Clear Browsing History", false) {
+                clearHistory()
+                Toast.makeText(this, "History cleared", Toast.LENGTH_SHORT).show()
+                renderSettingsUi()
+            }
+            clearBtn.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(10f)
+            }
+            content.addView(clearBtn)
+        }
+        if (hist.length() == 0) {
+            content.addView(TextView(this).apply {
+                text = "No browsing history yet. Sites you visit will appear here."
+                setTextColor(chromeMutedColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            })
+            return
+        }
+        for (i in 0 until hist.length()) {
+            val item = hist.optJSONObject(i) ?: continue
+            val url = item.optString("url")
+            val title = item.optString("title", url)
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundedBox(inputBgColor, inputBorderColor, 10f, 1f)
+                setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(6f)
+                }
+                setOnClickListener {
+                    closeAllOverlays()
+                    navigateCurrent(url)
+                }
+            }
+            card.addView(TextView(this).apply {
+                text = title
+                setTextColor(chromeTextColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTypeface(null, Typeface.BOLD)
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            card.addView(TextView(this).apply {
+                text = url
+                setTextColor(chromeMutedColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.MONOSPACE
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            content.addView(card)
         }
     }
 
@@ -5083,7 +5606,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             val applyBtn = makeSmallButton(
-                if (applyingBrowserUpdate) "Downloading v" + latestBrowserVer + "..." else "Download & Apply Update v" + latestBrowserVer,
+                if (applyingBrowserUpdate) "Syncing v" + latestBrowserVer + " & packages..." else "Apply OTA Update v" + latestBrowserVer + " (Sync Scripts)",
                 true
             ) {
                 fetchAndApplyBrowserUpdate()
@@ -5097,13 +5620,32 @@ class MainActivity : AppCompatActivity() {
                 prefs.edit()
                     .putString("browser_ui_version", "2.0.0")
                     .putString("reopen_settings_tab", "updates")
-                    .apply()
+                    .commit()
                 recreate()
             }
             revertBtn.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(8f)
             }
             releaseCard.addView(revertBtn)
+        }
+        val apkDownloadUrl = rel?.optString("apkUrl", "")?.trim().orEmpty()
+        val installApkBtn = makeSmallButton(
+            if (installingNativeApk) "Downloading in-place APK..." else "Install In-Place APK Update (Keep Data)",
+            true
+        ) {
+            downloadAndInstallNativeApkUpdate(apkDownloadUrl)
+        }
+        installApkBtn.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(8f)
+        }
+        releaseCard.addView(installApkBtn)
+        if (nativeUpdateProgress.isNotBlank()) {
+            releaseCard.addView(TextView(this).apply {
+                text = nativeUpdateProgress
+                setTextColor(chromeMutedColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setPadding(0, dp(6f), 0, 0)
+            })
         }
         content.addView(releaseCard)
 
@@ -5311,6 +5853,167 @@ Follow these 3 one-time steps so anyone visiting your BONTO page can customize M
 4. Put that \`modula-studio.html\` onto your BONTO page.
 `;
 
+const DESKTOP_WORKFLOW_YML = `name: Build Modula Desktop (Windows 7+ & Linux Beta)
+
+run-name: "Modula Desktop [\${{ inputs.target_platform }}-\${{ inputs.target_arch }}] [\${{ inputs.build_id }}]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: "Unique build ID"
+        required: true
+        type: string
+      config_b64:
+        description: "Base64-encoded Modula BrowserConfig JSON"
+        required: true
+        type: string
+      target_platform:
+        description: "Target OS: windows (7+ 64-bit) or linux (Beta)"
+        required: true
+        type: string
+      target_arch:
+        description: "Target CPU arch: amd64, arm64, or x86 (Linux 32-bit only)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    runs-on: \${{ inputs.target_platform == 'windows' && 'windows-latest' || 'ubuntu-latest' }}
+    steps:
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Generate modular Desktop Chromium project
+        shell: bash
+        env:
+          BUILD_ID: \${{ inputs.build_id }}
+          CONFIG_B64: \${{ inputs.config_b64 }}
+          TARGET_PLATFORM: \${{ inputs.target_platform }}
+          TARGET_ARCH: \${{ inputs.target_arch }}
+        run: |
+          npx --yes tsx scripts/generate-desktop.mjs
+
+      - name: Install Electron 22 (Win 7+ & Linux 32/64-bit LTS) & package build
+        shell: bash
+        working-directory: desktop-build
+        env:
+          TARGET_PLATFORM: \${{ inputs.target_platform }}
+          TARGET_ARCH: \${{ inputs.target_arch }}
+        run: |
+          npm install --no-audit --no-fund
+          ARCH_FLAG="--x64"
+          if [ "$TARGET_ARCH" = "arm64" ]; then
+            ARCH_FLAG="--arm64"
+          elif [ "$TARGET_ARCH" = "x86" ]; then
+            ARCH_FLAG="--ia32"
+          fi
+          if [ "$TARGET_PLATFORM" = "windows" ]; then
+            if [ "$TARGET_ARCH" = "x86" ]; then
+              echo "ERROR: 32-bit Windows is not supported. Windows requires 64-bit (amd64 or arm64)." >&2
+              exit 1
+            fi
+            npx electron-builder --win zip "$ARCH_FLAG" --publish never
+          else
+            npx electron-builder --linux tar.gz "$ARCH_FLAG" --publish never
+          fi
+
+      - name: Publish Desktop build to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: \${{ github.token }}
+          BUILD_ID: \${{ inputs.build_id }}
+          TARGET_PLATFORM: \${{ inputs.target_platform }}
+          TARGET_ARCH: \${{ inputs.target_arch }}
+        run: |
+          SAFE_ID="$(echo "$BUILD_ID" | tr -cd 'a-z0-9')"
+          OUT_NAME="$(cat desktop-build/.desktop-filename | tr -d '\\r\\n')"
+          if [ "$TARGET_PLATFORM" = "windows" ]; then
+            ART_SRC="$(ls desktop-build/dist/*.zip | head -n 1)"
+            LABEL="Windows 7+ (\${TARGET_ARCH})"
+          else
+            ART_SRC="$(ls desktop-build/dist/*.tar.gz | head -n 1)"
+            LABEL="Linux Beta (\${TARGET_ARCH})"
+          fi
+          OUT_FILE="$RUNNER_TEMP/\${OUT_NAME}"
+          cp "$ART_SRC" "$OUT_FILE"
+          gh release create "build-\${SAFE_ID}" "$OUT_FILE" \\
+            --title "Modula \${LABEL} (\${SAFE_ID})" \\
+            --notes "Automatically compiled Modula Desktop build for \${LABEL}. Supports in-place OTA updates." \\
+            --prerelease
+`;
+
+const GENERATE_DESKTOP_MJS = `import fs from 'node:fs/promises';
+import path from 'node:path';
+import {
+  generateDesktopProjectFiles,
+  getExportArtifactFilename,
+  isSupportedPlatformArch,
+} from '../src/utils/desktopGenerator.ts';
+import { DEFAULT_BROWSER_CONFIG } from '../src/data/modules.ts';
+
+async function writeConfined(baseDir, relPath, content) {
+  const resolvedBase = path.resolve(baseDir);
+  const cleanRel = relPath.replace(/^\\/+/, '');
+  const target = path.resolve(resolvedBase, cleanRel);
+  if (!target.startsWith(resolvedBase + path.sep)) {
+    throw new Error(\`Refusing to write outside build dir: \${relPath}\`);
+  }
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.writeFile(target, content, 'utf8');
+}
+
+async function main() {
+  const b64 = process.env.CONFIG_B64 || '';
+  if (!b64) {
+    throw new Error('Missing CONFIG_B64 environment variable');
+  }
+  const raw = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
+  const targetPlatform = (process.env.TARGET_PLATFORM || raw.targetPlatform || 'windows').trim().toLowerCase();
+  const targetArch = (process.env.TARGET_ARCH || raw.targetArch || 'amd64').trim().toLowerCase();
+
+  if (targetPlatform === 'windows' && targetArch === 'x86') {
+    throw new Error('32-bit Windows (x86) is not supported. Windows builds require Windows 7+ 64-bit (amd64 or arm64).');
+  }
+  if ((targetPlatform !== 'windows' && targetPlatform !== 'linux') || !isSupportedPlatformArch(targetPlatform, targetArch)) {
+    throw new Error(\`Unsupported desktop target: \${targetPlatform}/\${targetArch}\`);
+  }
+
+  const config = {
+    ...DEFAULT_BROWSER_CONFIG,
+    ...raw,
+    targetPlatform,
+    targetArch,
+  };
+
+  const outDir = path.resolve(process.env.OUT_DIR || path.resolve(process.cwd(), 'desktop-build'));
+  await fs.rm(outDir, { recursive: true, force: true });
+  await fs.mkdir(outDir, { recursive: true });
+
+  const files = generateDesktopProjectFiles(config);
+  for (const file of files) {
+    await writeConfined(outDir, file.path, file.content);
+  }
+
+  const filename = getExportArtifactFilename(config.appName, targetPlatform, targetArch);
+  await writeConfined(outDir, '.desktop-filename', filename + '\\n');
+  console.log(\`Generated Modula Desktop project (\${targetPlatform}/\${targetArch}) -> \${outDir} (\${filename})\`);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`;
+
 const WRANGLER_TOML = `name = "young-paper-e233modula-apk-builder"
 main = "cloudflare-worker/worker.js"
 compatibility_date = "2025-01-01"
@@ -5322,7 +6025,12 @@ export function generateCloudBuilderKitFiles(): CloudBuilderKitFile[] {
     {
       path: '.github/workflows/build-custom-apk.yml',
       content: GITHUB_WORKFLOW_YML,
-      summary: 'GitHub Actions workflow that compiles and signs custom modula.apk builds on demand',
+      summary: 'GitHub Actions workflow that compiles and signs custom modula.apk builds with persistent in-place update signing',
+    },
+    {
+      path: '.github/workflows/build-desktop.yml',
+      content: DESKTOP_WORKFLOW_YML,
+      summary: 'GitHub Actions workflow that builds Windows 7+ (64-bit amd64/arm64) and Linux Beta (amd64/arm64/x86 32-bit) packages',
     },
     {
       path: 'scripts/generate-project.mjs',
@@ -5330,9 +6038,14 @@ export function generateCloudBuilderKitFiles(): CloudBuilderKitFile[] {
       summary: 'Zero-dependency generator turning each visitor config into a full preview-matched Android Chromium APK',
     },
     {
+      path: 'scripts/generate-desktop.mjs',
+      content: GENERATE_DESKTOP_MJS,
+      summary: 'Generator turning each visitor config into a Windows 7+ or Linux Beta Electron 22 Chromium build',
+    },
+    {
       path: 'cloudflare-worker/worker.js',
       content: CLOUDFLARE_WORKER_SOURCE,
-      summary: 'Free Cloudflare Worker bridge that triggers builds and streams signed modula.apk downloads',
+      summary: 'Free Cloudflare Worker bridge that triggers Android, Windows 7+, and Linux Beta builds and serves OTA updates',
     },
     {
       path: 'wrangler.toml',

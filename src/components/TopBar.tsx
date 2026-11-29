@@ -14,7 +14,7 @@ const NAV_ITEMS: Array<{ id: StudioView; label: string }> = [
   { id: 'modules', label: 'Modules' },
   { id: 'customize', label: 'Customize' },
   { id: 'benchmark', label: 'Benchmark' },
-  { id: 'apk-code', label: 'APK Build' },
+  { id: 'apk-code', label: 'Builds' },
 ];
 
 export function TopBar({
@@ -76,19 +76,22 @@ export function TopBar({
         </nav>
 
         {/* Zone 3: Single Primary Action */}
-        <div className="flex items-center shrink-0">
+        <div className="flex items-center min-w-0 shrink">
           <button
             type="button"
             onClick={onExportApk}
             disabled={isBuildingApk}
-            className="inline-flex items-center gap-2 px-4 py-2 min-h-[40px] text-xs sm:text-sm font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] active:scale-[0.99] disabled:opacity-70 disabled:cursor-wait rounded-lg transition-all whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB]"
+            title={isBuildingApk ? `Building ${apkFilename}...` : `Export ${apkFilename}`}
+            className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 min-h-[40px] max-w-[210px] sm:max-w-none text-xs sm:text-sm font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] active:scale-[0.99] disabled:opacity-70 disabled:cursor-wait rounded-lg transition-all whitespace-nowrap cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB]"
           >
             {isBuildingApk ? (
               <Loader2 className="w-4 h-4 shrink-0 animate-spin" aria-hidden="true" />
             ) : (
               <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
             )}
-            <span>{isBuildingApk ? `Building ${apkFilename}...` : `Export ${apkFilename}`}</span>
+            <span className="truncate">
+              {isBuildingApk ? `Building ${apkFilename}...` : `Export ${apkFilename}`}
+            </span>
           </button>
         </div>
       </div>

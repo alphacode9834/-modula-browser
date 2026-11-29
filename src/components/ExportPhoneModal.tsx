@@ -7,10 +7,13 @@ import {
   Download,
   FileArchive,
   Loader2,
+  Monitor,
   Smartphone,
+  Terminal,
   X,
 } from 'lucide-react';
 import type { BrowserConfig, BrowserMetrics } from '../types/browser';
+import { resolvePlatformTarget } from '../utils/desktopGenerator';
 
 export type ExportModalPhase = 'guide' | 'compiling' | 'apk-ready' | 'zip-ready' | 'error';
 
@@ -98,31 +101,88 @@ export function ExportPhoneModal({
     }
   };
 
-  const phoneSteps = [
-    {
-      num: '01',
-      title: `Move ${apkFilename} onto your Android phone`,
-      detail:
-        'Connect your phone to your PC with a USB cable, send the file via Quick Share or Google Drive, or download it straight in your phone browser.',
-    },
-    {
-      num: '02',
-      title: `Open your Files app and tap ${apkFilename}`,
-      detail:
-        'Open the Downloads folder on your Android phone and tap the APK file to start Android’s installer.',
-    },
-    {
-      num: '03',
-      title: 'Allow "Install unknown apps" once',
-      detail:
-        'When Android asks for permission, tap Settings, turn ON "Allow from this source", then tap Back.',
-    },
-    {
-      num: '04',
-      title: `Tap Install, then open ${config.appName}`,
-      detail: `Your custom Chromium browser (${config.packageId}) installs to your home screen with all ${metrics.enabledCount} chosen modules active.`,
-    },
-  ];
+  const targetInfo = resolvePlatformTarget(config);
+  const isWindows = config.targetPlatform === 'windows';
+  const isLinux = config.targetPlatform === 'linux';
+  const isDesktop = isWindows || isLinux;
+
+  const installSteps = isWindows
+    ? [
+        {
+          num: '01',
+          title: `Extract ${apkFilename}`,
+          detail: `Right-click ${apkFilename} on Windows 7 SP1, Windows 8.1, Windows 10, or Windows 11 (64-bit ${targetInfo.arch.toUpperCase()}) and choose Extract All.`,
+        },
+        {
+          num: '02',
+          title: `Run ${config.appName}.exe`,
+          detail:
+            'Open the extracted folder and double-click the Modula executable. No admin privileges or installer wizard required.',
+        },
+        {
+          num: '03',
+          title: 'Use Tab Islands & Draggable Tabs',
+          detail:
+            'Drag tabs to reorder them, click + Island to group tabs into color-coded collapsible islands, and press Ctrl+Shift+T to reopen closed tabs.',
+        },
+        {
+          num: '04',
+          title: 'In-Place Updates (No Reinstall)',
+          detail:
+            'Open Settings → Updates anytime to sync new browser modules and apply updates in place while keeping bookmarks, history, and Tab Islands.',
+        },
+      ]
+    : isLinux
+      ? [
+          {
+            num: '01',
+            title: `Extract ${apkFilename} (Linux Beta · ${targetInfo.arch})`,
+            detail: `Run tar -xzf ${apkFilename} on any ${targetInfo.arch === 'x86' ? '32-bit x86 (i386/ia32)' : targetInfo.arch === 'arm64' ? '64-bit ARM64 (aarch64)' : '64-bit AMD64 (x86_64)'} Linux distribution.`,
+          },
+          {
+            num: '02',
+            title: 'Launch Modula Browser',
+            detail:
+              'Enter the extracted directory and run ./modula-browser (add --no-sandbox only if your kernel restricts unprivileged user namespaces).',
+          },
+          {
+            num: '03',
+            title: 'Use Tab Islands & Shields',
+            detail:
+              'Built on Electron 22 Chromium LTS with draggable tabs, Tab Islands, Ad/Tracker Shield, Cookie Zapper, and 5 color palettes.',
+          },
+          {
+            num: '04',
+            title: 'In-Place Beta Updates',
+            detail:
+              'Settings → Updates pulls new module scripts and hot-updates your Beta build without wiping your Linux profile.',
+          },
+        ]
+      : [
+          {
+            num: '01',
+            title: `Move ${apkFilename} onto your Android phone`,
+            detail:
+              'Connect your phone to your PC with a USB cable, send the file via Quick Share or Google Drive, or download it straight in your phone browser.',
+          },
+          {
+            num: '02',
+            title: `Open your Files app and tap ${apkFilename}`,
+            detail:
+              'Open the Downloads folder on your Android phone and tap the APK file to start Android’s installer.',
+          },
+          {
+            num: '03',
+            title: 'Allow "Install unknown apps" once',
+            detail:
+              'When Android asks for permission, tap Settings, turn ON "Allow from this source", then tap Back.',
+          },
+          {
+            num: '04',
+            title: `Install & update in-place forever`,
+            detail: `${config.appName} (${config.packageId}) uses a persistent signing key and FileProvider updater, so future updates upgrade directly over the app without uninstalling.`,
+          },
+        ];
 
   return (
     <div
@@ -139,28 +199,37 @@ export function ExportPhoneModal({
         {/* Modal Header */}
         <div className="px-5 py-4 border-b border-[#ECEFF3] flex items-start justify-between gap-4">
           <div className="min-w-0">
-            <h2
-              id="export-modal-title"
-              className="font-display text-lg font-bold tracking-tight text-[#0F172A]"
-            >
-              {phase === 'compiling'
-                ? `Building ${apkFilename}...`
-                : phase === 'apk-ready'
-                  ? `${apkFilename} is ready for your phone`
-                  : phase === 'zip-ready'
-                    ? `Exported project to build ${apkFilename}`
-                    : phase === 'error'
-                      ? `Could not compile ${apkFilename}`
-                      : `How to get and run ${apkFilename} on your phone`}
-            </h2>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2
+                id="export-modal-title"
+                className="font-display text-lg font-bold tracking-tight text-[#0F172A]"
+              >
+                {phase === 'compiling'
+                  ? `Building ${apkFilename}...`
+                  : phase === 'apk-ready'
+                    ? `${apkFilename} is ready`
+                    : phase === 'zip-ready'
+                      ? `Exported project for ${targetInfo.shortLabel}`
+                      : phase === 'error'
+                        ? `Could not compile ${apkFilename}`
+                        : `How to install ${apkFilename} (${targetInfo.shortLabel})`}
+              </h2>
+              {targetInfo.isBeta && (
+                <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-[#FEF3C7] text-[#92400E] border border-[#FDE68A]">
+                  Beta
+                </span>
+              )}
+            </div>
             <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#64748B]">
-              <span className="font-mono text-[#0F172A]">{config.packageId}</span>
+              <span className="font-mono text-[#0F172A]">{targetInfo.label}</span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">
                 {metrics.enabledCount}/{metrics.totalCount} modules
               </span>
               <span aria-hidden="true">·</span>
-              <span className="font-mono tabular-nums">~{metrics.apkSizeMb.toFixed(2)} MB APK</span>
+              <span className="font-mono tabular-nums">
+                {isDesktop ? targetInfo.minOsNote : `~${metrics.apkSizeMb.toFixed(2)} MB APK`}
+              </span>
               {buildMs !== null && phase === 'apk-ready' && (
                 <>
                   <span aria-hidden="true">·</span>
@@ -362,17 +431,27 @@ export function ExportPhoneModal({
             </div>
           )}
 
-          {/* Always-visible Phone Installation Guide */}
+          {/* Always-visible Platform Installation Guide */}
           <section aria-labelledby="phone-install-steps-heading" className="space-y-3">
             <div className="flex items-center gap-2">
-              <Smartphone className="w-4 h-4 text-[#2563EB] shrink-0" aria-hidden="true" />
+              {isWindows ? (
+                <Monitor className="w-4 h-4 text-[#2563EB] shrink-0" aria-hidden="true" />
+              ) : isLinux ? (
+                <Terminal className="w-4 h-4 text-[#D97706] shrink-0" aria-hidden="true" />
+              ) : (
+                <Smartphone className="w-4 h-4 text-[#2563EB] shrink-0" aria-hidden="true" />
+              )}
               <h3 id="phone-install-steps-heading" className="text-sm font-semibold text-[#0F172A]">
-                How to install &amp; run {apkFilename} on your Android phone
+                {isWindows
+                  ? `How to run ${apkFilename} on Windows 7+ (64-bit)`
+                  : isLinux
+                    ? `How to run ${apkFilename} on Linux (Beta · ${targetInfo.arch})`
+                    : `How to install & run ${apkFilename} on your Android phone`}
               </h3>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {phoneSteps.map((step) => (
+              {installSteps.map((step) => (
                 <div
                   key={step.num}
                   className="p-3.5 rounded-lg border border-[#E4E7EC] bg-white space-y-1"
@@ -389,7 +468,11 @@ export function ExportPhoneModal({
             </div>
 
             <p className="text-[11px] text-[#64748B] leading-relaxed">
-              Note: Android 8.0 or newer is required (iPhone/iOS cannot install Android <code className="font-mono">.apk</code> files). Because your custom browser is self-signed, Play Protect may show a one-time &ldquo;Install anyway&rdquo; prompt—tap <strong>More details → Install anyway</strong>.
+              {isWindows
+                ? 'Requires 64-bit Windows 7 SP1, Windows 8.1, Windows 10, or Windows 11 (AMD64 or ARM64). 32-bit Windows is not supported; use Linux (Beta) x86 for 32-bit hardware.'
+                : isLinux
+                  ? 'Linux support is currently in Beta and supports 64-bit AMD64, 64-bit ARM64, and 32-bit x86 (i386/ia32) via Electron 22 Chromium LTS.'
+                  : 'Note: Android 8.0 or newer is required. Persistent release signing allows future Modula builds to update in-place without uninstalling or losing bookmarks.'}
             </p>
           </section>
         </div>

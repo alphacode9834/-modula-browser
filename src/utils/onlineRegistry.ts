@@ -8,6 +8,7 @@ export interface BrowserReleaseUpdate {
   sizeKb: number;
   publishedAt: string;
   highlights: string[];
+  apkUrl?: string;
 }
 
 export interface RegistryModuleSummary {
@@ -114,15 +115,16 @@ export const CHROME_EXT_ID_RE = /^[a-p]{32}$/;
 
 export const BROWSER_RELEASE_UPDATE: BrowserReleaseUpdate = {
   baseVersion: '2.0.0',
-  latestVersion: '2.1.0',
-  releaseName: 'Aurora UI Overhaul',
-  sizeKb: 18.4,
-  publishedAt: '2026-11-28',
+  latestVersion: '2.2.0',
+  releaseName: 'Islands & Desktop Edition',
+  sizeKb: 22.8,
+  publishedAt: '2026-11-29',
+  apkUrl: 'https://young-paper-e233modula-apk-builder.wrigglesworthcallum.workers.dev/latest-apk',
   highlights: [
-    'Floating frosted-glass omnibox bar with crisp elevation & thumb-friendly dock',
-    'Redesigned Start Page with ambient accent glow, glass search bar & tactile cards',
-    'Chrome Web Store extension compatibility layer with on-demand online fetching',
-    'Live GitHub-synced OTA browser updates & storage-saving modular packages',
+    'Tab Islands, drag-and-drop tab reordering, pinned tabs, Ctrl+Shift+T reopen & browsing history',
+    'True in-place updates via persistent keystore signing and FileProvider upgrade installer (no reinstall)',
+    'Windows 7+ (AMD64, ARM64) and Linux Beta (AMD64, ARM64, x86 32-bit) desktop builds',
+    'Critical bug patches for OTA module storage sync, page zoom controls & polished frosted chrome',
   ],
 };
 
@@ -131,11 +133,11 @@ export const DEFAULT_SITE_CONFIG: SiteConfig = {
   builderPaused: false,
   announcementBar: {
     enabled: true,
-    label: 'Release v2.1.0',
+    label: 'Release v2.2.0',
     message:
-      'Modula v2.1.0 Aurora UI & Chrome Web Store extensions are now live via GitHub + Cloudflare.',
+      'Modula v2.2.0 adds Tab Islands, draggable tabs, true in-place updates, Windows 7+ (64-bit) & Linux Beta builds.',
     ctaText: 'Open GitHub',
-    ctaUrl: 'https://github.com/alphacode9834',
+    ctaUrl: 'https://github.com/alphacode9834/-modula-browser',
   },
   adSpaces: [
     {
@@ -143,11 +145,11 @@ export const DEFAULT_SITE_CONFIG: SiteConfig = {
       placement: 'header-strip',
       enabled: true,
       label: 'Featured',
-      title: 'Build Lean Android Browsers in the Cloud',
+      title: 'Build Lean Android, Windows 7+ & Linux Beta Browsers',
       description:
-        'Free GitHub Actions + Cloudflare Worker compilation with zero-bloat on-demand module fetching.',
+        'Free GitHub Actions + Cloudflare Worker compilation with true in-place updates and zero-bloat modules.',
       ctaText: 'View Repository',
-      ctaUrl: 'https://github.com/alphacode9834',
+      ctaUrl: 'https://github.com/alphacode9834/-modula-browser',
     },
     {
       id: 'space-sidebar-card',

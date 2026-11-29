@@ -4,7 +4,9 @@ import { generateCloudBuilderKitFiles } from '../src/utils/cloudBuilderKit.ts';
 
 const SYNC_PATHS = new Set([
   '.github/workflows/build-custom-apk.yml',
+  '.github/workflows/build-desktop.yml',
   'scripts/generate-project.mjs',
+  'scripts/generate-desktop.mjs',
   'cloudflare-worker/worker.js',
   'wrangler.toml',
 ]);

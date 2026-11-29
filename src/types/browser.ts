@@ -122,6 +122,8 @@ export type DensityPreset = 'compact' | 'standard' | 'comfortable';
 
 export type TargetPlatform = 'android' | 'windows' | 'linux';
 
+export type TargetArch = 'universal' | 'amd64' | 'arm64' | 'x86';
+
 export type StudioView = 'modules' | 'customize' | 'benchmark' | 'apk-code';
 
 export interface SpeedDialShortcut {
@@ -136,6 +138,7 @@ export interface BrowserConfig {
   appName: string;
   packageId: string;
   targetPlatform: TargetPlatform;
+  targetArch?: TargetArch;
   searchEngine: SearchEngineId;
   enabledModules: Record<ModuleId, boolean>;
   themeMode: BrowserThemeMode;
@@ -161,6 +164,13 @@ export interface BrowserMetrics {
   speedRating: 'Ultra-Fast' | 'Fast' | 'Balanced' | 'Feature-Heavy';
 }
 
+export interface TabIsland {
+  id: string;
+  name: string;
+  color: string;
+  collapsed: boolean;
+}
+
 export interface BrowserTab {
   id: string;
   title: string;
@@ -168,6 +178,15 @@ export interface BrowserTab {
   history: string[];
   historyIndex: number;
   frozen?: boolean;
+  pinned?: boolean;
+  islandId?: string | null;
+}
+
+export interface HistoryEntry {
+  id: string;
+  title: string;
+  url: string;
+  visitedAt: number | string;
 }
 
 export interface DownloadItem {

@@ -199,8 +199,8 @@ android {
         applicationId = "${pkg}"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.0.0"
+        versionCode = System.getenv("MODULA_VERSION_CODE")?.toIntOrNull() ?: 4
+        versionName = "2.2.0"
 
 ${buildConfigFlags}
         buildConfigField("int", "ACTIVE_MODULE_COUNT", "${activeCount}")
@@ -264,6 +264,7 @@ dependencies {
   await writeConfined(outDir, 'app/src/main/AndroidManifest.xml', `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
@@ -274,6 +275,15 @@ dependencies {
         android:hardwareAccelerated="true">
         <meta-data android:name="android.webkit.WebView.MetricsOptOut" android:value="true" />
         <meta-data android:name="android.webkit.WebView.EnableSafeBrowsing" android:value="true" />
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${pkg}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -293,6 +303,13 @@ dependencies {
         </activity>
     </application>
 </manifest>
+`);
+
+  await writeConfined(outDir, 'app/src/main/res/xml/file_paths.xml', `<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="apk_updates" path="." />
+    <external-files-path name="downloads" path="Download/" />
+</paths>
 `);
 
   // Custom Modula Launcher Icon & Lean On-Device Raw JSON Seeds (only enabled modules; 0 bundled extensions)
@@ -382,6 +399,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -391,6 +409,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -404,7 +423,22 @@ class MainActivity : AppCompatActivity() {
         var title: String = "New Tab",
         var url: String = START_URL,
         var frozen: Boolean = false,
+        var pinned: Boolean = false,
+        var islandId: String? = null,
         val blockedCount: AtomicInteger = AtomicInteger(0)
+    )
+
+    private data class TabIsland(
+        val id: String,
+        var name: String,
+        var colorHex: String,
+        var collapsed: Boolean = false
+    )
+
+    private data class ClosedTabRecord(
+        val title: String,
+        val url: String,
+        val islandId: String?
     )
 
     private data class DownloadEntry(
@@ -422,9 +456,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var prefs: SharedPreferences
 
     private val tabs = mutableListOf<BrowserTab>()
+    private val islands = mutableListOf<TabIsland>()
+    private val recentlyClosedTabs = ArrayDeque<ClosedTabRecord>()
+    private val islandColors = listOf("#2563EB", "#059669", "#D97706", "#7C3AED", "#DC2626", "#0891B2")
     private val downloads = mutableListOf<DownloadEntry>()
     private var activeTabIndex = 0
     private var nextTabId = 1L
+    private var nextIslandId = 1
+    private var installingNativeApk = false
+    private var nativeUpdateProgress = ""
 
     private var desktopModeActive = false
     private var readerModeActive = false
@@ -510,6 +550,49 @@ class MainActivity : AppCompatActivity() {
     private fun installedModulesFile(): File = File(filesDir, "modula_installed_modules.json")
 
     private fun installedExtensionsFile(): File = File(filesDir, "modula_installed_extensions.json")
+
+    private fun historyFile(): File = File(filesDir, "modula_history.json")
+
+    private fun loadHistory(): JSONArray {
+        return try {
+            val f = historyFile()
+            if (f.exists()) JSONArray(f.readText(Charsets.UTF_8)) else JSONArray()
+        } catch (_: Exception) {
+            JSONArray()
+        }
+    }
+
+    private fun recordHistory(title: String, url: String) {
+        if (url.isBlank() || url == START_URL) return
+        try {
+            val current = loadHistory()
+            val next = JSONArray()
+            next.put(JSONObject().apply {
+                put("title", title.ifBlank { url }.take(64))
+                put("url", url)
+                put("visitedAt", System.currentTimeMillis())
+            })
+            var count = 1
+            for (i in 0 until current.length()) {
+                if (count >= 60) break
+                val item = current.optJSONObject(i) ?: continue
+                if (item.optString("url") == url) continue
+                next.put(item)
+                count++
+            }
+            historyFile().writeText(next.toString(), Charsets.UTF_8)
+        } catch (_: Exception) {
+            // Ignore history write error
+        }
+    }
+
+    private fun clearHistory() {
+        try {
+            historyFile().writeText("[]", Charsets.UTF_8)
+        } catch (_: Exception) {
+            // Ignore
+        }
+    }
 
     private fun loadModules(): JSONArray {
         cachedInstalledModules?.let { return it }
@@ -868,16 +951,138 @@ class MainActivity : AppCompatActivity() {
         renderSettingsUi()
         Thread {
             val rel = httpGetJson("/registry/browser-update")
+            var refreshedMods = 0
+            var refreshedExts = 0
+            // Re-download latest JS payloads for every installed module & extension without wiping user data
+            val currentMods = loadModules()
+            val nextMods = JSONArray()
+            for (i in 0 until currentMods.length()) {
+                val m = currentMods.optJSONObject(i) ?: continue
+                val mid = m.optString("id")
+                val pkg = if (mid.isNotBlank()) httpGetJson("/registry/modules/" + Uri.encode(mid)) else null
+                if (pkg != null) {
+                    nextMods.put(pkg)
+                    refreshedMods++
+                } else {
+                    nextMods.put(m)
+                }
+            }
+            val currentExts = loadExtensions()
+            val nextExts = JSONArray()
+            for (i in 0 until currentExts.length()) {
+                val ext = currentExts.optJSONObject(i) ?: continue
+                val eid = ext.optString("id")
+                val cwsId = ext.optString("chromeStoreId")
+                val endpoint = if (cwsId.isNotBlank()) "/registry/chrome-ext/" + Uri.encode(cwsId) else "/registry/extensions/" + Uri.encode(eid)
+                val pkg = if (eid.isNotBlank()) httpGetJson(endpoint) else null
+                if (pkg != null) {
+                    pkg.put("enabled", ext.optBoolean("enabled", true))
+                    nextExts.put(pkg)
+                    refreshedExts++
+                } else {
+                    nextExts.put(ext)
+                }
+            }
             runOnUiThread {
                 applyingBrowserUpdate = false
-                val targetVersion = rel?.optString("latestVersion", "2.1.0") ?: "2.1.0"
-                val relName = rel?.optString("releaseName", "Aurora UI Overhaul") ?: "Aurora UI Overhaul"
+                if (refreshedMods > 0) saveModules(nextMods)
+                if (refreshedExts > 0) saveExtensions(nextExts)
+                val targetVersion = rel?.optString("latestVersion", "2.2.0") ?: "2.2.0"
+                val relName = rel?.optString("releaseName", "Modula 2.2") ?: "Modula 2.2"
                 prefs.edit()
                     .putString("browser_ui_version", targetVersion)
                     .putString("reopen_settings_tab", "updates")
-                    .apply()
-                Toast.makeText(this, "Updated to Modula v" + targetVersion + " (" + relName + ")", Toast.LENGTH_LONG).show()
+                    .commit()
+                Toast.makeText(
+                    this,
+                    "Updated to v" + targetVersion + " (" + relName + ") — synced " + refreshedMods + " modules & " + refreshedExts + " extensions",
+                    Toast.LENGTH_LONG
+                ).show()
                 recreate()
+            }
+        }.start()
+    }
+
+    private fun downloadAndInstallNativeApkUpdate(explicitApkUrl: String) {
+        if (installingNativeApk) return
+        val base = BuildConfig.REGISTRY_BASE_URL.trim().trimEnd('/')
+        val targetUrl = when {
+            explicitApkUrl.endsWith(".apk", ignoreCase = true) -> explicitApkUrl
+            base.startsWith("https://") || base.startsWith("http://") -> base + "/latest-apk"
+            else -> explicitApkUrl
+        }
+        if (!targetUrl.startsWith("https://") && !targetUrl.startsWith("http://")) {
+            Toast.makeText(this, "No update server URL configured.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        installingNativeApk = true
+        nativeUpdateProgress = "Downloading signed update APK..."
+        renderSettingsUi()
+        Thread {
+            try {
+                val conn = URL(targetUrl).openConnection() as HttpURLConnection
+                conn.instanceFollowRedirects = true
+                conn.connectTimeout = 15000
+                conn.readTimeout = 60000
+                conn.requestMethod = "GET"
+                val status = conn.responseCode
+                if (status !in 200..299) {
+                    throw Exception("Server returned HTTP " + status)
+                }
+                val totalBytes = conn.contentLengthLong
+                val outFile = File(cacheDir, "modula-update.apk")
+                if (outFile.exists()) outFile.delete()
+                var downloaded = 0L
+                var lastPct = -1
+                conn.inputStream.use { input ->
+                    FileOutputStream(outFile).use { output ->
+                        val buf = ByteArray(16384)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            output.write(buf, 0, read)
+                            downloaded += read
+                            if (totalBytes > 0) {
+                                val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                                if (pct != lastPct && (pct % 10 == 0 || pct == 100)) {
+                                    lastPct = pct
+                                    runOnUiThread {
+                                        nativeUpdateProgress = "Downloading update APK (" + pct + "%)..."
+                                        renderSettingsUi()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                conn.disconnect()
+                // Validate APK ZIP header (PK) before launching native Android in-place updater
+                val header = ByteArray(4)
+                outFile.inputStream().use { it.read(header) }
+                val validApk = header[0].toInt() == 0x50 && header[1].toInt() == 0x4B && header[2].toInt() == 0x03 && header[3].toInt() == 0x04
+                if (!validApk) {
+                    outFile.delete()
+                    throw Exception("Downloaded file is not a valid APK package.")
+                }
+                val apkUri = FileProvider.getUriForFile(this, packageName + ".fileprovider", outFile)
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(apkUri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runOnUiThread {
+                    installingNativeApk = false
+                    nativeUpdateProgress = "Update APK ready — tap Update in Android installer (all bookmarks & settings stay intact)."
+                    renderSettingsUi()
+                    startActivity(installIntent)
+                }
+            } catch (err: Exception) {
+                runOnUiThread {
+                    installingNativeApk = false
+                    nativeUpdateProgress = "In-place APK update failed: " + (err.message ?: "Unknown error")
+                    renderSettingsUi()
+                    Toast.makeText(this, nativeUpdateProgress, Toast.LENGTH_LONG).show()
+                }
             }
         }.start()
     }
@@ -2451,15 +2656,76 @@ class MainActivity : AppCompatActivity() {
 
     private fun closeTab(index: Int) {
         if (index !in tabs.indices) return
+        if (tabs[index].pinned) {
+            Toast.makeText(this, "Unpin tab before closing", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val removed = tabs[index]
+        if (removed.url != START_URL) {
+            recentlyClosedTabs.addFirst(ClosedTabRecord(removed.title, removed.url, removed.islandId))
+            while (recentlyClosedTabs.size > 15) recentlyClosedTabs.removeLast()
+        }
         if (tabs.size == 1) {
             loadStartPage(tabs[0])
             return
         }
-        val removed = tabs.removeAt(index)
+        tabs.removeAt(index)
         webContainer.removeView(removed.webView)
         removed.webView.destroy()
         val nextIdx = if (activeTabIndex >= tabs.size) tabs.size - 1 else activeTabIndex
         switchToTab(nextIdx)
+    }
+
+    private fun reopenLastClosedTab() {
+        val last = recentlyClosedTabs.removeFirstOrNull()
+        if (last == null) {
+            Toast.makeText(this, "No recently closed tabs", Toast.LENGTH_SHORT).show()
+            return
+        }
+        openNewTab(last.url)
+        currentTab()?.islandId = last.islandId
+        refreshTabUi()
+    }
+
+    private fun moveTab(fromIdx: Int, toIdx: Int) {
+        if (fromIdx !in tabs.indices || toIdx !in tabs.indices || fromIdx == toIdx) return
+        val activeTab = currentTab()
+        val moved = tabs.removeAt(fromIdx)
+        tabs.add(toIdx, moved)
+        activeTabIndex = tabs.indexOfFirst { it.id == activeTab?.id }.coerceAtLeast(0)
+        refreshTabUi()
+    }
+
+    private fun togglePinTab(index: Int) {
+        val tab = tabs.getOrNull(index) ?: return
+        tab.pinned = !tab.pinned
+        refreshTabUi()
+    }
+
+    private fun createIslandForTab(index: Int) {
+        val tab = tabs.getOrNull(index) ?: return
+        if (tab.islandId != null) {
+            tab.islandId = null
+            refreshTabUi()
+            return
+        }
+        val colorHex = islandColors[(nextIslandId - 1) % islandColors.size]
+        val island = TabIsland(
+            id = "isl-" + nextIslandId,
+            name = "Island " + nextIslandId,
+            colorHex = colorHex,
+            collapsed = false
+        )
+        nextIslandId++
+        islands.add(island)
+        tab.islandId = island.id
+        refreshTabUi()
+    }
+
+    private fun toggleIslandCollapse(islandId: String) {
+        val isl = islands.find { it.id == islandId } ?: return
+        isl.collapsed = !isl.collapsed
+        refreshTabUi()
     }
 
     private fun currentTab(): BrowserTab? = tabs.getOrNull(activeTabIndex)
@@ -2489,6 +2755,7 @@ class MainActivity : AppCompatActivity() {
         }
         tab.url = target
         tab.blockedCount.set(0)
+        recordHistory(tab.title, target)
         tab.webView.loadUrl(target)
         updateAddressDisplay(tab)
     }
@@ -2506,21 +2773,51 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshTabUi() {
         tabCountBtn?.text = tabs.size.toString()
-        tabTrayHeader?.text = "Open Tabs (" + tabs.size + ")"
+        tabTrayHeader?.text = "Open Tabs (" + tabs.size + ") · Islands (" + islands.size + ")"
 
         tabStripContainer?.let { strip ->
             strip.removeAllViews()
+            val renderedIslands = mutableSetOf<String>()
             tabs.forEachIndexed { idx, tab ->
+                val islId = tab.islandId
+                val island = if (islId != null) islands.find { it.id == islId } else null
+                if (island != null && !renderedIslands.contains(island.id)) {
+                    renderedIslands.add(island.id)
+                    val islColor = try { Color.parseColor(island.colorHex) } catch (_: Exception) { accentColor }
+                    val islCount = tabs.count { it.islandId == island.id }
+                    val islPill = TextView(this).apply {
+                        text = island.name + " (" + islCount + ")" + if (island.collapsed) " +" else ""
+                        setTextColor(Color.WHITE)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        setTypeface(null, Typeface.BOLD)
+                        background = roundedBox(islColor, islColor, 99f, 1f)
+                        setPadding(dp(9f), dp(4f), dp(9f), dp(4f))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { marginEnd = dp(5f) }
+                        setOnClickListener { toggleIslandCollapse(island.id) }
+                    }
+                    strip.addView(islPill)
+                }
+                if (island != null && island.collapsed && idx != activeTabIndex) {
+                    return@forEachIndexed
+                }
                 val isCurrent = idx == activeTabIndex
+                val islBorder = if (island != null) {
+                    try { Color.parseColor(island.colorHex) } catch (_: Exception) { accentColor }
+                } else {
+                    if (isCurrent) (if (isAuroraUi) accentColor else inputBorderColor) else Color.TRANSPARENT
+                }
                 val chip = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     val chipRadius = if (isAuroraUi) 99f else 8f
                     background = roundedBox(
                         if (isCurrent) inputBgColor else Color.TRANSPARENT,
-                        if (isCurrent) (if (isAuroraUi) accentColor else inputBorderColor) else Color.TRANSPARENT,
+                        islBorder,
                         chipRadius,
-                        1f
+                        if (island != null) 1.5f else 1f
                     )
                     setPadding(dp(if (isAuroraUi) 12f else 10f), dp(5f), dp(8f), dp(5f))
                     layoutParams = LinearLayout.LayoutParams(
@@ -2529,7 +2826,7 @@ class MainActivity : AppCompatActivity() {
                     ).apply { marginEnd = dp(6f) }
                 }
                 val titleView = TextView(this).apply {
-                    text = tab.title
+                    text = (if (tab.pinned) "[PIN] " else "") + tab.title
                     setTextColor(if (isCurrent) chromeTextColor else chromeMutedColor)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     if (isCurrent) setTypeface(null, Typeface.BOLD)
@@ -2538,20 +2835,26 @@ class MainActivity : AppCompatActivity() {
                     ellipsize = TextUtils.TruncateAt.END
                     setOnClickListener { switchToTab(idx) }
                 }
-                val closeView = TextView(this).apply {
-                    text = " x"
-                    setTextColor(chromeMutedColor)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    typeface = Typeface.MONOSPACE
-                    setPadding(dp(5f), 0, dp(2f), 0)
-                    setOnClickListener { closeTab(idx) }
-                }
                 chip.addView(titleView)
-                chip.addView(closeView)
+                if (!tab.pinned) {
+                    val closeView = TextView(this).apply {
+                        text = " x"
+                        setTextColor(chromeMutedColor)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        typeface = Typeface.MONOSPACE
+                        setPadding(dp(5f), 0, dp(2f), 0)
+                        setOnClickListener { closeTab(idx) }
+                    }
+                    chip.addView(closeView)
+                }
                 strip.addView(chip)
             }
             val addBtn = makeIconBtn("+", chromeTextColor, 16f) { openNewTab(START_URL) }
             strip.addView(addBtn)
+            if (recentlyClosedTabs.isNotEmpty()) {
+                val reopenBtn = makeIconBtn("Undo", accentColor, 11f) { reopenLastClosedTab() }
+                strip.addView(reopenBtn)
+            }
         }
 
         if (tabTrayVisible) {
@@ -2562,22 +2865,38 @@ class MainActivity : AppCompatActivity() {
     private fun refreshTabTrayList() {
         val list = tabTrayList ?: return
         list.removeAllViews()
+        if (recentlyClosedTabs.isNotEmpty()) {
+            val undoBtn = makeSmallButton("Reopen Closed Tab (" + recentlyClosedTabs.size + ")", false) {
+                reopenLastClosedTab()
+            }
+            undoBtn.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8f)
+            }
+            list.addView(undoBtn)
+        }
         tabs.forEachIndexed { idx, tab ->
             val isCurrent = idx == activeTabIndex
+            val island = islands.find { it.id == tab.islandId }
+            val borderColor = if (island != null) {
+                try { Color.parseColor(island.colorHex) } catch (_: Exception) { accentColor }
+            } else if (isCurrent) accentColor else chromeBorderColor
             val card = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+                orientation = LinearLayout.VERTICAL
                 background = roundedBox(
                     if (isCurrent) inputBgColor else Color.TRANSPARENT,
-                    if (isCurrent) accentColor else chromeBorderColor,
+                    borderColor,
                     10f,
-                    1f
+                    if (island != null) 1.5f else 1f
                 )
-                setPadding(dp(12f), dp(10f), dp(8f), dp(10f))
+                setPadding(dp(12f), dp(10f), dp(10f), dp(8f))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = dp(8f) }
+            }
+            val topRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
             }
             val textCol = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -2587,8 +2906,9 @@ class MainActivity : AppCompatActivity() {
                     toggleTabTray(forceClose = true)
                 }
             }
+            val prefix = (if (tab.pinned) "[PIN] " else "") + (if (island != null) "[" + island.name + "] " else "")
             textCol.addView(TextView(this).apply {
-                text = tab.title
+                text = prefix + tab.title
                 setTextColor(chromeTextColor)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 setTypeface(null, Typeface.BOLD)
@@ -2603,8 +2923,41 @@ class MainActivity : AppCompatActivity() {
                 setSingleLine(true)
                 ellipsize = TextUtils.TruncateAt.END
             })
-            card.addView(textCol)
-            card.addView(makeIconBtn("Close", chromeMutedColor, 11f) { closeTab(idx) })
+            topRow.addView(textCol)
+            if (!tab.pinned) {
+                topRow.addView(makeIconBtn("Close", chromeMutedColor, 11f) { closeTab(idx) })
+            }
+            card.addView(topRow)
+
+            val actionsRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(6f), 0, 0)
+            }
+            actionsRow.addView(makeSmallButton(if (tab.pinned) "Unpin" else "Pin", tab.pinned) {
+                togglePinTab(idx)
+            })
+            actionsRow.addView(makeSmallButton(if (island != null) "Ungroup" else "+ Island", island != null) {
+                createIslandForTab(idx)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = dp(6f)
+                }
+            })
+            if (idx > 0) {
+                actionsRow.addView(makeSmallButton("< Move", false) { moveTab(idx, idx - 1) }.apply {
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = dp(6f)
+                    }
+                })
+            }
+            if (idx < tabs.size - 1) {
+                actionsRow.addView(makeSmallButton("Move >", false) { moveTab(idx, idx + 1) }.apply {
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = dp(6f)
+                    }
+                })
+            }
+            card.addView(actionsRow)
             list.addView(card)
         }
     }
@@ -2870,6 +3223,7 @@ class MainActivity : AppCompatActivity() {
             Pair("modules", "Modules (" + countInstalledModules() + "/60)"),
             Pair("store", "Ext Store (" + loadExtensions().length() + ")"),
             Pair("bookmarks", "Bookmarks"),
+            Pair("history", "History"),
             Pair("updates", if (hasBrowserUpdate) "Updates (1)" else "Updates")
         )
         tabSpecs.forEach { (id, label) ->
@@ -2905,7 +3259,66 @@ class MainActivity : AppCompatActivity() {
             "modules" -> renderModulesSettings(content)
             "store" -> renderExtensionsSettings(content)
             "bookmarks" -> renderBookmarksSettings(content)
+            "history" -> renderHistorySettings(content)
             else -> renderUpdatesSettings(content)
+        }
+    }
+
+    private fun renderHistorySettings(content: LinearLayout) {
+        val hist = loadHistory()
+        addSectionHeading(content, "Browsing History (" + hist.length() + ")")
+        if (hist.length() > 0) {
+            val clearBtn = makeSmallButton("Clear Browsing History", false) {
+                clearHistory()
+                Toast.makeText(this, "History cleared", Toast.LENGTH_SHORT).show()
+                renderSettingsUi()
+            }
+            clearBtn.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(10f)
+            }
+            content.addView(clearBtn)
+        }
+        if (hist.length() == 0) {
+            content.addView(TextView(this).apply {
+                text = "No browsing history yet. Sites you visit will appear here."
+                setTextColor(chromeMutedColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            })
+            return
+        }
+        for (i in 0 until hist.length()) {
+            val item = hist.optJSONObject(i) ?: continue
+            val url = item.optString("url")
+            val title = item.optString("title", url)
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundedBox(inputBgColor, inputBorderColor, 10f, 1f)
+                setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(6f)
+                }
+                setOnClickListener {
+                    closeAllOverlays()
+                    navigateCurrent(url)
+                }
+            }
+            card.addView(TextView(this).apply {
+                text = title
+                setTextColor(chromeTextColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTypeface(null, Typeface.BOLD)
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            card.addView(TextView(this).apply {
+                text = url
+                setTextColor(chromeMutedColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.MONOSPACE
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            content.addView(card)
         }
     }
 
@@ -3901,7 +4314,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             val applyBtn = makeSmallButton(
-                if (applyingBrowserUpdate) "Downloading v" + latestBrowserVer + "..." else "Download & Apply Update v" + latestBrowserVer,
+                if (applyingBrowserUpdate) "Syncing v" + latestBrowserVer + " & packages..." else "Apply OTA Update v" + latestBrowserVer + " (Sync Scripts)",
                 true
             ) {
                 fetchAndApplyBrowserUpdate()
@@ -3915,13 +4328,32 @@ class MainActivity : AppCompatActivity() {
                 prefs.edit()
                     .putString("browser_ui_version", "2.0.0")
                     .putString("reopen_settings_tab", "updates")
-                    .apply()
+                    .commit()
                 recreate()
             }
             revertBtn.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(8f)
             }
             releaseCard.addView(revertBtn)
+        }
+        val apkDownloadUrl = rel?.optString("apkUrl", "")?.trim().orEmpty()
+        val installApkBtn = makeSmallButton(
+            if (installingNativeApk) "Downloading in-place APK..." else "Install In-Place APK Update (Keep Data)",
+            true
+        ) {
+            downloadAndInstallNativeApkUpdate(apkDownloadUrl)
+        }
+        installApkBtn.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(8f)
+        }
+        releaseCard.addView(installApkBtn)
+        if (nativeUpdateProgress.isNotBlank()) {
+            releaseCard.addView(TextView(this).apply {
+                text = nativeUpdateProgress
+                setTextColor(chromeMutedColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setPadding(0, dp(6f), 0, 0)
+            })
         }
         content.addView(releaseCard)
 

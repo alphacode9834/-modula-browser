@@ -456,8 +456,8 @@ test('onlineRegistry strips scripts from manifest, serves full packages + Chrome
   } = await import('./onlineRegistry.ts');
 
   assert.equal(BROWSER_RELEASE_UPDATE.baseVersion, '2.0.0');
-  assert.equal(BROWSER_RELEASE_UPDATE.latestVersion, '2.1.0');
-  assert.equal(BROWSER_RELEASE_UPDATE.releaseName, 'Aurora UI Overhaul');
+  assert.equal(BROWSER_RELEASE_UPDATE.latestVersion, '2.2.0');
+  assert.equal(BROWSER_RELEASE_UPDATE.releaseName, 'Islands & Desktop Edition');
 
   const manifest = buildRegistryManifest();
   assert.equal(manifest.modules.length, 60);
@@ -569,10 +569,190 @@ test('all 5 themes are accepted by sanitizeBuildConfig and generated MainActivit
     // 7. Zero emojis in generated MainActivity.kt
     const emojiPattern = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
     assert.equal(emojiPattern.test(mainKt), false, 'MainActivity.kt must contain ZERO emojis');
+
+    // 8. v2.2.0 features: Tab Islands, draggable/reorderable tabs, pin/reopen, history, and true in-place APK upgrades
+    assert.ok(mainKt.includes('data class TabIsland('), 'MainActivity.kt must define TabIsland');
+    assert.ok(mainKt.includes('data class ClosedTabRecord('), 'MainActivity.kt must define ClosedTabRecord');
+    assert.ok(mainKt.includes('modula_history.json'), 'MainActivity.kt must persist browsing history');
+    assert.ok(mainKt.includes('reopenLastClosedTab('), 'MainActivity.kt must support reopening closed tabs');
+    assert.ok(mainKt.includes('moveTab('), 'MainActivity.kt must support tab reordering');
+    assert.ok(mainKt.includes('togglePinTab('), 'MainActivity.kt must support pinning tabs');
+    assert.ok(mainKt.includes('createIslandForTab('), 'MainActivity.kt must support Tab Islands');
+    assert.ok(mainKt.includes('toggleIslandCollapse('), 'MainActivity.kt must support collapsing Tab Islands');
+    assert.ok(
+      mainKt.includes('downloadAndInstallNativeApkUpdate('),
+      'MainActivity.kt must support direct in-place APK download and install'
+    );
+    assert.equal(
+      mainKt.includes('installedModulesMap'),
+      false,
+      'Fixed bug: MainActivity.kt must not reference undefined installedModulesMap'
+    );
+    assert.equal(
+      mainKt.includes('saveInstalledModules'),
+      false,
+      'Fixed bug: MainActivity.kt must not reference undefined saveInstalledModules'
+    );
+
+    const manifest = await fs.readFile(
+      path.join(tmpDir, 'android-build', 'app', 'src', 'main', 'AndroidManifest.xml'),
+      'utf8'
+    );
+    const filePathsXml = await fs.readFile(
+      path.join(tmpDir, 'android-build', 'app', 'src', 'main', 'res', 'xml', 'file_paths.xml'),
+      'utf8'
+    );
+    const gradleKts = await fs.readFile(
+      path.join(tmpDir, 'android-build', 'app', 'build.gradle.kts'),
+      'utf8'
+    );
+    assert.ok(manifest.includes('REQUEST_INSTALL_PACKAGES'), 'AndroidManifest must declare REQUEST_INSTALL_PACKAGES');
+    assert.ok(manifest.includes('androidx.core.content.FileProvider'), 'AndroidManifest must declare FileProvider');
+    assert.ok(filePathsXml.includes('<cache-path'), 'file_paths.xml must expose cache-path for APK upgrades');
+    assert.ok(gradleKts.includes('MODULA_VERSION_CODE'), 'build.gradle.kts must support monotonic MODULA_VERSION_CODE');
+    assert.ok(gradleKts.includes('versionName = "2.2.0"'), 'build.gradle.kts must set versionName 2.2.0');
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Windows 7+ (64-bit only) & Linux Beta (amd64/arm64/x86 32-bit) matrix, desktop generator, and workflows enforce architecture rules', async () => {
+  const { sanitizeBuildConfig } = await import('./apkBuilderServer.ts');
+  const {
+    generateDesktopProjectFiles,
+    getExportArtifactFilename,
+    isSupportedPlatformArch,
+  } = await import('./desktopGenerator.ts');
+  const { generateCloudBuilderKitFiles } = await import('./cloudBuilderKit.ts');
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { spawnSync } = await import('node:child_process');
+
+  // Strict architecture matrix checks
+  assert.equal(isSupportedPlatformArch('android', 'universal'), true);
+  assert.equal(isSupportedPlatformArch('windows', 'amd64'), true);
+  assert.equal(isSupportedPlatformArch('windows', 'arm64'), true);
+  assert.equal(isSupportedPlatformArch('windows', 'x86'), false, '32-bit Windows MUST be rejected');
+  assert.equal(isSupportedPlatformArch('linux', 'amd64'), true);
+  assert.equal(isSupportedPlatformArch('linux', 'arm64'), true);
+  assert.equal(isSupportedPlatformArch('linux', 'x86'), true, '32-bit Linux Beta MUST be allowed');
+
+  // sanitizeBuildConfig enforces matrix
+  const win32 = sanitizeBuildConfig({
+    ...DEFAULT_BROWSER_CONFIG,
+    targetPlatform: 'windows',
+    targetArch: 'x86',
+  });
+  assert.equal(win32.ok, false, 'sanitizeBuildConfig must reject 32-bit Windows');
+
+  for (const [platform, arch] of [
+    ['android', 'universal'],
+    ['windows', 'amd64'],
+    ['windows', 'arm64'],
+    ['linux', 'amd64'],
+    ['linux', 'arm64'],
+    ['linux', 'x86'],
+  ] as const) {
+    const res = sanitizeBuildConfig({
+      ...DEFAULT_BROWSER_CONFIG,
+      targetPlatform: platform,
+      targetArch: arch,
+    });
+    assert.equal(res.ok, true, `${platform}/${arch} must pass sanitizeBuildConfig`);
+    if (res.ok) {
+      assert.equal(res.config.targetPlatform, platform);
+      assert.equal(res.config.targetArch, arch);
+    }
+  }
+
+  // Export filenames match platform/arch
+  assert.equal(
+    getExportArtifactFilename('Modula', 'windows', 'amd64'),
+    'modula-win-amd64.zip'
+  );
+  assert.equal(
+    getExportArtifactFilename('Modula', 'linux', 'x86'),
+    'modula-linux-x86-beta.tar.gz'
+  );
+
+  // Desktop Electron 22.3.27 generator check
+  const winFiles = generateDesktopProjectFiles({
+    ...DEFAULT_BROWSER_CONFIG,
+    targetPlatform: 'windows',
+    targetArch: 'amd64',
+  });
+  const pkgFile = winFiles.find((f) => f.path === 'package.json');
+  const mainJs = winFiles.find((f) => f.path === 'main.js');
+  const rendererHtml = winFiles.find((f) => f.path === 'renderer.html');
+  assert.ok(pkgFile && mainJs && rendererHtml);
+
+  const parsedPkg = JSON.parse(pkgFile.content);
+  assert.equal(parsedPkg.devDependencies.electron, '22.3.27', 'Must pin Electron 22.3.27 for Windows 7+ LTS support');
+  const winTarget = parsedPkg.build.win.target[0];
+  assert.deepEqual(winTarget.arch, ['x64', 'arm64'], 'Windows build targets must be 64-bit only (no ia32)');
+  const linuxTarget = parsedPkg.build.linux.target[0];
+  assert.deepEqual(linuxTarget.arch, ['x64', 'arm64', 'ia32'], 'Linux Beta targets must include x64, arm64, and 32-bit ia32');
+
+  assert.ok(mainJs.content.includes('modula:apply-update'), 'Desktop main.js must support in-place OTA updates');
+  assert.ok(rendererHtml.content.includes('island-pill'), 'Desktop renderer must include Tab Islands');
+  assert.ok(rendererHtml.content.includes('draggable'), 'Desktop renderer must support draggable tabs');
+  const emojiPattern = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
+  assert.equal(emojiPattern.test(rendererHtml.content), false, 'Desktop renderer must contain ZERO emojis');
+
+  // Verify cloud kit workflows & worker
+  const kitFiles = generateCloudBuilderKitFiles();
+  const apkWf = kitFiles.find((f) => f.path === '.github/workflows/build-custom-apk.yml');
+  const desktopWf = kitFiles.find((f) => f.path === '.github/workflows/build-desktop.yml');
+  const desktopGen = kitFiles.find((f) => f.path === 'scripts/generate-desktop.mjs');
+  const worker = kitFiles.find((f) => f.path === 'cloudflare-worker/worker.js');
+  assert.ok(apkWf && desktopWf && desktopGen && worker);
+
+  assert.ok(apkWf.content.includes('actions/cache@v4'), 'Android workflow must cache persistent signing keystore');
+  assert.ok(apkWf.content.includes('MODULA_VERSION_CODE'), 'Android workflow must set monotonic versionCode');
+  assert.ok(desktopWf.content.includes('windows-latest'), 'Desktop workflow must build Windows on windows-latest');
+  assert.ok(desktopWf.content.includes('ubuntu-latest'), 'Desktop workflow must build Linux Beta on ubuntu-latest');
+  assert.ok(worker.content.includes('/latest-apk'), 'Worker must expose /latest-apk for in-place APK upgrades');
+  assert.ok(worker.content.includes('build-desktop.yml'), 'Worker must dispatch build-desktop.yml for Windows/Linux');
+
+  // Actually execute scripts/generate-desktop.mjs for Linux 32-bit Beta and verify rejection of Windows 32-bit
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'modula-desktop-test-'));
+  try {
+    const outDir = path.join(tmpDir, 'desktop-build');
+    const tsxBin = path.resolve(process.cwd(), 'node_modules', '.bin', 'tsx');
+    const scriptPath = path.resolve(process.cwd(), 'scripts', 'generate-desktop.mjs');
+
+    const linux32Cfg = Buffer.from(
+      JSON.stringify({ ...DEFAULT_BROWSER_CONFIG, targetPlatform: 'linux', targetArch: 'x86' }),
+      'utf8'
+    ).toString('base64');
+    const okRun = spawnSync(tsxBin, [scriptPath], {
+      cwd: process.cwd(),
+      env: { ...process.env, CONFIG_B64: linux32Cfg, OUT_DIR: outDir },
+      encoding: 'utf8',
+    });
+    assert.equal(okRun.status, 0, `generate-desktop.mjs failed for linux/x86: ${okRun.stderr}`);
+
+    const genPkg = JSON.parse(await fs.readFile(path.join(outDir, 'package.json'), 'utf8'));
+    assert.equal(genPkg.devDependencies.electron, '22.3.27');
+    const genName = (await fs.readFile(path.join(outDir, '.desktop-filename'), 'utf8')).trim();
+    assert.equal(genName, 'modula-linux-x86-beta.tar.gz');
+
+    const win32Cfg = Buffer.from(
+      JSON.stringify({ ...DEFAULT_BROWSER_CONFIG, targetPlatform: 'windows', targetArch: 'x86' }),
+      'utf8'
+    ).toString('base64');
+    const badRun = spawnSync(tsxBin, [scriptPath], {
+      cwd: process.cwd(),
+      env: { ...process.env, CONFIG_B64: win32Cfg, OUT_DIR: outDir },
+      encoding: 'utf8',
+    });
+    assert.notEqual(badRun.status, 0, 'generate-desktop.mjs must refuse 32-bit Windows builds');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 
