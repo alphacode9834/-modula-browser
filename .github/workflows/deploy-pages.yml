@@ -30,17 +30,31 @@ jobs:
           node-version: "22"
 
       - name: Install dependencies
-        run: npm install --no-audit --no-fund
+        run: npm install --legacy-peer-deps --no-audit --no-fund
 
-      - name: Build Modula Browser Studio & Public GitHub Pages HTML
+      - name: Sync Encrypted Admin PIN Secret to Cloudflare Worker (Optional)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          MODULA_ADMIN_PIN: ${{ secrets.MODULA_ADMIN_PIN }}
+        run: |
+          if [ -n "$MODULA_ADMIN_PIN" ] && [ -n "$CLOUDFLARE_API_TOKEN" ]; then
+            printf '%s' "$MODULA_ADMIN_PIN" | npx --yes wrangler secret put ADMIN_PIN
+          else
+            echo "Skipping optional Cloudflare secret sync (set CLOUDFLARE_API_TOKEN + MODULA_ADMIN_PIN to enable)."
+          fi
+
+      - name: Build Modula Browser Studio & Admin Console for GitHub Pages
         env:
           MODULA_CLOUD_BUILDER_URL: ${{ vars.MODULA_CLOUD_BUILDER_URL || 'https://young-paper-e233modula-apk-builder.wrigglesworthcallum.workers.dev' }}
           MODULA_PUBLIC_MODE: "true"
         run: |
           npm run build
           node scripts/build-standalone-html.mjs
-          mkdir -p pages-dist
+          mkdir -p pages-dist/admin-html
           cp public/modula-studio.html pages-dist/index.html
+          cp public/admin.html pages-dist/admin.html
+          cp public/admin.html pages-dist/admin-html/index.html
           touch pages-dist/.nojekyll
 
       - name: Setup GitHub Pages

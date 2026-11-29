@@ -26,5 +26,12 @@
   <body class="bg-[#F7F8FA] text-[#0F172A] antialiased selection:bg-[#2563EB]/15 selection:text-[#1D4ED8]">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
+    <script>
+      if (window.location.hostname.endsWith('.github.io') && document.querySelector('script[src="/src/main.tsx"]')) {
+        var p = window.location.pathname;
+        var base = p.endsWith('/') ? p : (p.endsWith('.html') ? p.replace(/[^/]*$/, '') : p + '/');
+        window.location.replace(base + 'public/modula-studio.html' + window.location.search + window.location.hash);
+      }
+    </script>
   </body>
 </html>

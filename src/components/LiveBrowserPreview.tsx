@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  Bookmark,
   BookOpen,
   CheckCircle2,
   CloudDownload,
@@ -53,11 +54,13 @@ import { resolveNavigationInput } from '../utils/browserEngine';
 import { MODULA_LAUNCHER_ICON_PNG_B64 } from '../utils/modulaIconData';
 import {
   BROWSER_RELEASE_UPDATE,
+  buildChromeStoreFallbackPackage,
   buildRegistryManifest,
   calculateModuleSizeKb,
   calculateStorageSummary,
   getRegistryExtensionPackage,
   getRegistryModulePackage,
+  parseChromeStoreId,
   type BrowserReleaseUpdate,
   type RegistryManifest,
 } from '../utils/onlineRegistry';
@@ -99,6 +102,24 @@ function highlightMatches(text: string, query: string): React.ReactNode {
 }
 
 const BROWSER_UI_VERSION_KEY = 'modula_preview_ui_version_v1';
+const PREVIEW_BOOKMARKS_KEY = 'modula_preview_bookmarks_v1';
+const PREVIEW_EXTENSIONS_KEY = 'modula_preview_extensions_v1';
+
+interface SavedBookmarkItem {
+  id: string;
+  title: string;
+  url: string;
+  accent: string;
+  letter: string;
+}
+
+const THEME_OPTIONS: Array<{ id: BrowserThemeMode; label: string; swatch: string }> = [
+  { id: 'light', label: 'Light', swatch: '#FFFFFF' },
+  { id: 'sepia', label: 'Warm Paper', swatch: '#F5EFE2' },
+  { id: 'graphite', label: 'Graphite', swatch: '#0F172A' },
+  { id: 'midnight', label: 'Midnight', swatch: '#0B132B' },
+  { id: 'amoled', label: 'AMOLED', swatch: '#000000' },
+];
 
 export function LiveBrowserPreview({
   config,
@@ -125,15 +146,32 @@ export function LiveBrowserPreview({
   const [burnMessage, setBurnMessage] = useState<string | null>(null);
   const [omniboxFocused, setOmniboxFocused] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<'general' | 'modules' | 'store' | 'updates'>('general');
+  const [settingsTab, setSettingsTab] = useState<
+    'general' | 'bookmarks' | 'modules' | 'store' | 'updates'
+  >('general');
   const [localThemeOverride, setLocalThemeOverride] = useState<BrowserThemeMode | null>(null);
   const [localSearchOverride, setLocalSearchOverride] = useState<SearchEngineId | null>(null);
   const [localFontOverride, setLocalFontOverride] = useState<number | null>(null);
   const [localBottomOverride, setLocalBottomOverride] = useState<boolean | null>(null);
+  const [savedBookmarks, setSavedBookmarks] = useState<SavedBookmarkItem[]>(() => {
+    try {
+      const raw = window.localStorage.getItem(PREVIEW_BOOKMARKS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+  const [bookmarkTitleInput, setBookmarkTitleInput] = useState('');
+  const [bookmarkUrlInput, setBookmarkUrlInput] = useState('');
+  const [cookieDismissedUrls, setCookieDismissedUrls] = useState<Record<string, boolean>>({});
   const [browserVersion, setBrowserVersion] = useState<string>(() => {
     try {
       const saved = window.localStorage.getItem(BROWSER_UI_VERSION_KEY);
-      return saved === '2.1.0' ? '2.1.0' : '2.0.0';
+      return saved && /^\d+\.\d+\.\d+/.test(saved) ? saved : '2.0.0';
     } catch {
       return '2.0.0';
     }
@@ -153,16 +191,46 @@ export function LiveBrowserPreview({
   const [moduleFilter, setModuleFilter] = useState<'all' | 'installed' | 'available' | ModuleCategory>('all');
   const [storeSearch, setStoreSearch] = useState('');
   const [storeCategory, setStoreCategory] = useState<'all' | ExtensionCategory>('all');
-  // Start with ZERO pre-installed extensions to save storage; fetch from online store on demand
-  const [installedExtensions, setInstalledExtensions] = useState<BrowserExtension[]>([]);
+  const [storeSourceFilter, setStoreSourceFilter] = useState<'all' | 'chrome-web-store' | 'modula'>('all');
+  const [chromeStoreInput, setChromeStoreInput] = useState('');
+  const [isFetchingChromeExt, setIsFetchingChromeExt] = useState(false);
+  // Start with ZERO pre-installed extensions unless user already installed some in localStorage
+  const [installedExtensions, setInstalledExtensions] = useState<BrowserExtension[]>(() => {
+    try {
+      const raw = window.localStorage.getItem(PREVIEW_EXTENSIONS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
   const [customExtName, setCustomExtName] = useState('');
   const [customExtCode, setCustomExtCode] = useState('');
   const [updateCheckStatus, setUpdateCheckStatus] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
-  const isAuroraUi = browserVersion === '2.1.0';
+  const isAuroraUi = browserVersion !== '2.0.0';
   const hasBrowserUpdate =
     availableRelease !== null && availableRelease.latestVersion !== browserVersion;
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(PREVIEW_BOOKMARKS_KEY, JSON.stringify(savedBookmarks));
+    } catch {
+      // ignore storage error
+    }
+  }, [savedBookmarks]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(PREVIEW_EXTENSIONS_KEY, JSON.stringify(installedExtensions));
+    } catch {
+      // ignore storage error
+    }
+  }, [installedExtensions]);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -317,6 +385,9 @@ export function LiveBrowserPreview({
         installed: true,
         enabled: true,
         builtIn: pkg.builtIn,
+        source: pkg.source,
+        chromeStoreId: pkg.chromeStoreId,
+        storeUrl: pkg.storeUrl,
         script: pkg.script,
       };
       setInstalledExtensions((prev) => {
@@ -334,6 +405,55 @@ export function LiveBrowserPreview({
       showToast(`Failed to fetch ${extName} from online store`);
     } finally {
       setFetchingIds((prev) => ({ ...prev, [`ext:${extId}`]: false }));
+    }
+  };
+
+  const handleInstallChromeExtensionByInput = async () => {
+    const chromeId = parseChromeStoreId(chromeStoreInput);
+    if (!chromeId) {
+      showToast('Paste a Chrome Web Store URL or 32-char extension ID');
+      return;
+    }
+    setIsFetchingChromeExt(true);
+    try {
+      const endpoint = resolveRegistryEndpoint(`/chrome-ext/${chromeId}`);
+      let pkg = getRegistryExtensionPackage(chromeId);
+      if (endpoint) {
+        const res = await fetch(endpoint, { cache: 'no-store' });
+        if (res.ok) {
+          pkg = await res.json();
+        }
+      }
+      if (!pkg) {
+        pkg = buildChromeStoreFallbackPackage(chromeId);
+      }
+      const hydrated: BrowserExtension = {
+        id: pkg.id,
+        name: pkg.name,
+        category: pkg.category,
+        author: pkg.author,
+        rating: pkg.rating,
+        description: pkg.description,
+        version: pkg.latestVersion,
+        latestVersion: pkg.latestVersion,
+        installed: true,
+        enabled: true,
+        builtIn: false,
+        source: 'chrome-web-store',
+        chromeStoreId: chromeId,
+        storeUrl: pkg.storeUrl,
+        script: pkg.script,
+      };
+      setInstalledExtensions((prev) => [
+        hydrated,
+        ...prev.filter((x) => x.id !== hydrated.id),
+      ]);
+      setChromeStoreInput('');
+      showToast(`Fetched Chrome extension: ${hydrated.name} (${pkg.sizeKb.toFixed(1)} KB)`);
+    } catch {
+      showToast('Could not fetch Chrome Web Store extension');
+    } finally {
+      setIsFetchingChromeExt(false);
     }
   };
 
@@ -434,37 +554,158 @@ export function LiveBrowserPreview({
         ? 'py-3 px-3.5'
         : 'py-2 px-2.5';
 
+  const activeEnabledExtensions = useMemo(
+    () => (m['extension-engine'] ? installedExtensions.filter((e) => e.enabled) : []),
+    [m, installedExtensions]
+  );
+
+  const activeExtIds = useMemo(
+    () => new Set(activeEnabledExtensions.map((e) => e.id)),
+    [activeEnabledExtensions]
+  );
+
+  const isAdShieldActive =
+    Boolean(m['ad-tracker-shield']) ||
+    activeExtIds.has('cws-cjpalhdlnbpafiamejdnhcphjbkeiagm') ||
+    activeExtIds.has('ext-ad-collapse');
+
+  const isCookieZapActive =
+    Boolean(m['cookie-banner-zap']) || activeExtIds.has('ext-cookie-reject');
+
+  const isDarkReaderExtActive =
+    activeExtIds.has('cws-eimadpbcbfnmbkopoojfekhnkhdbieeh') ||
+    activeExtIds.has('ext-dark-invert');
+
+  const isSepiaExtActive = activeExtIds.has('ext-night-sepia');
+  const isOutlineExtActive = activeExtIds.has('ext-css-grid-debug');
+  const isFocusReadExtActive = activeExtIds.has('ext-bionic-read');
+
   const chromeBg =
     effectiveTheme === 'amoled'
       ? 'bg-[#000000] text-[#F8FAFC] border-[#1F2937]'
-      : effectiveTheme === 'graphite'
-        ? 'bg-[#0F172A] text-[#F8FAFC] border-[#1E293B]'
-        : 'bg-[#FFFFFF] text-[#0F172A] border-[#E4E7EC]';
+      : effectiveTheme === 'midnight'
+        ? 'bg-[#0B132B] text-[#E2E8F0] border-[#1C2541]'
+        : effectiveTheme === 'graphite'
+          ? 'bg-[#0F172A] text-[#F8FAFC] border-[#1E293B]'
+          : effectiveTheme === 'sepia'
+            ? 'bg-[#F5EFE2] text-[#2C2416] border-[#DFD4BC]'
+            : 'bg-[#FFFFFF] text-[#0F172A] border-[#E4E7EC]';
 
   const chromeInputBg =
     effectiveTheme === 'amoled'
       ? 'bg-[#111111] text-[#F8FAFC] placeholder:text-[#64748B] border-[#262626]'
-      : effectiveTheme === 'graphite'
-        ? 'bg-[#1E293B] text-[#F8FAFC] placeholder:text-[#94A3B8] border-[#334155]'
-        : 'bg-[#F1F5F9] text-[#0F172A] placeholder:text-[#64748B] border-[#E2E8F0]';
+      : effectiveTheme === 'midnight'
+        ? 'bg-[#16203D] text-[#E2E8F0] placeholder:text-[#94A3B8] border-[#28365A]'
+        : effectiveTheme === 'graphite'
+          ? 'bg-[#1E293B] text-[#F8FAFC] placeholder:text-[#94A3B8] border-[#334155]'
+          : effectiveTheme === 'sepia'
+            ? 'bg-[#ECE3D0] text-[#2C2416] placeholder:text-[#786B55] border-[#D8CBB0]'
+            : 'bg-[#F1F5F9] text-[#0F172A] placeholder:text-[#64748B] border-[#E2E8F0]';
 
-  const pageDark = m['force-dark-web'] || effectiveTheme !== 'light';
+  const isDarkTheme =
+    effectiveTheme === 'graphite' || effectiveTheme === 'midnight' || effectiveTheme === 'amoled';
+  const resolvedNav = useMemo(
+    () => resolveNavigationInput(activeTab.url, activeSearchEngine),
+    [activeTab.url, activeSearchEngine]
+  );
+
+  const pageDark =
+    resolvedNav.kind === 'start'
+      ? isDarkTheme
+      : Boolean(m['force-dark-web']) || isDarkReaderExtActive || isDarkTheme;
+
   const pageSurfaceBg =
     effectiveTheme === 'amoled' && pageDark
       ? 'bg-[#000000] text-[#E5E7EB]'
-      : pageDark
-        ? 'bg-[#0B1120] text-[#E2E8F0]'
-        : 'bg-[#FFFFFF] text-[#0F172A]';
+      : effectiveTheme === 'midnight' && pageDark
+        ? 'bg-[#070D1F] text-[#E2E8F0]'
+        : pageDark
+          ? 'bg-[#0B1120] text-[#E2E8F0]'
+          : effectiveTheme === 'sepia'
+            ? 'bg-[#FAF6EC] text-[#2C2416]'
+            : 'bg-[#FFFFFF] text-[#0F172A]';
 
-  const resolvedNav = useMemo(
-    () => resolveNavigationInput(activeTab.url, config.searchEngine),
-    [activeTab.url, config.searchEngine]
-  );
+  const cardSurfaceCls = pageDark
+    ? effectiveTheme === 'midnight'
+      ? 'bg-[#111A36] border-[#1F2D52]'
+      : 'bg-[#111827] border-[#1F2937]'
+    : effectiveTheme === 'sepia'
+      ? 'bg-[#F2E9D7] border-[#DFD4BC]'
+      : 'bg-[#F8FAFC] border-[#E2E8F0]';
 
   const currentDemoPage = useMemo(
     () => DEMO_PAGES.find((p) => p.url === resolvedNav.url) ?? null,
     [resolvedNav.url]
   );
+
+  const normalizeBookmarkUrl = (raw: string): string => {
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    return `https://${trimmed}`;
+  };
+
+  const isCurrentPageBookmarked = useMemo(() => {
+    if (!activeTab.url || activeTab.url === 'modula://start') return false;
+    return savedBookmarks.some((b) => b.url.toLowerCase() === activeTab.url.toLowerCase());
+  }, [activeTab.url, savedBookmarks]);
+
+  const handleSaveBookmark = (rawTitle: string, rawUrl: string) => {
+    const cleanUrl = normalizeBookmarkUrl(rawUrl);
+    if (!cleanUrl || cleanUrl.startsWith('modula://')) {
+      showToast('Enter a valid website URL to save');
+      return;
+    }
+    let derivedTitle = rawTitle.trim();
+    if (!derivedTitle) {
+      try {
+        derivedTitle = new URL(cleanUrl).hostname.replace(/^www\./, '');
+      } catch {
+        derivedTitle = cleanUrl.slice(0, 28);
+      }
+    }
+    const letter = (derivedTitle.charAt(0) || 'B').toUpperCase();
+    const newItem: SavedBookmarkItem = {
+      id: `bm-${Date.now()}`,
+      title: derivedTitle,
+      url: cleanUrl,
+      accent: effectiveAccent,
+      letter,
+    };
+    setSavedBookmarks((prev) => [
+      newItem,
+      ...prev.filter((b) => b.url.toLowerCase() !== cleanUrl.toLowerCase()),
+    ]);
+    showToast(`Saved bookmark: ${derivedTitle}`);
+  };
+
+  const handleToggleCurrentBookmark = () => {
+    if (!activeTab.url || activeTab.url === 'modula://start') {
+      setSettingsTab('bookmarks');
+      setSettingsOpen(true);
+      return;
+    }
+    if (isCurrentPageBookmarked) {
+      setSavedBookmarks((prev) =>
+        prev.filter((b) => b.url.toLowerCase() !== activeTab.url.toLowerCase())
+      );
+      showToast('Removed bookmark');
+    } else {
+      handleSaveBookmark(activeTab.title || '', activeTab.url);
+    }
+  };
+
+  const handleDeleteBookmark = (url: string) => {
+    setSavedBookmarks((prev) => prev.filter((b) => b.url !== url));
+    showToast('Bookmark removed');
+  };
+
+  const closeAllOverlays = () => {
+    setSettingsOpen(false);
+    setTabTrayOpen(false);
+    setDownloadsOpen(false);
+    setFabMenuOpen(false);
+  };
 
   // Count Find-in-Page matches on active demo page
   const findMatchCount = useMemo(() => {
@@ -482,7 +723,8 @@ export function LiveBrowserPreview({
   }, [findQuery, currentDemoPage]);
 
   const navigateTo = (rawUrl: string) => {
-    const resolved = resolveNavigationInput(rawUrl, config.searchEngine);
+    closeAllOverlays();
+    const resolved = resolveNavigationInput(rawUrl, activeSearchEngine);
     setIsLoading(true);
     const loadDelay = Math.max(90, Math.min(480, Math.round(metrics.avgPageLoadMs / 3.5)));
 
@@ -510,9 +752,10 @@ export function LiveBrowserPreview({
   };
 
   const handleGoBack = () => {
+    closeAllOverlays();
     if (activeTab.historyIndex <= 0) return;
     const prevUrl = activeTab.history[activeTab.historyIndex - 1];
-    const resolved = resolveNavigationInput(prevUrl, config.searchEngine);
+    const resolved = resolveNavigationInput(prevUrl, activeSearchEngine);
     setTabs((prev) =>
       prev.map((tab) =>
         tab.id === activeTab.id
@@ -528,9 +771,10 @@ export function LiveBrowserPreview({
   };
 
   const handleGoForward = () => {
+    closeAllOverlays();
     if (activeTab.historyIndex >= activeTab.history.length - 1) return;
     const nextUrl = activeTab.history[activeTab.historyIndex + 1];
-    const resolved = resolveNavigationInput(nextUrl, config.searchEngine);
+    const resolved = resolveNavigationInput(nextUrl, activeSearchEngine);
     setTabs((prev) =>
       prev.map((tab) =>
         tab.id === activeTab.id
@@ -546,6 +790,7 @@ export function LiveBrowserPreview({
   };
 
   const handleNewTab = () => {
+    closeAllOverlays();
     if (!m['multi-tab-strip']) {
       navigateTo('modula://start');
       return;
@@ -564,17 +809,16 @@ export function LiveBrowserPreview({
       newTab,
     ]);
     setActiveTabId(id);
-    setTabTrayOpen(false);
   };
 
   const handleSwitchTab = (id: string) => {
+    closeAllOverlays();
     setTabs((prev) =>
       prev.map((t) =>
         t.id === id ? { ...t, frozen: false } : m['tab-freezer'] ? { ...t, frozen: true } : t
       )
     );
     setActiveTabId(id);
-    setTabTrayOpen(false);
   };
 
   const handleCloseTab = (id: string) => {
@@ -592,6 +836,7 @@ export function LiveBrowserPreview({
   };
 
   const handleBurnSession = () => {
+    closeAllOverlays();
     const fresh = createInitialTab();
     setTabs([fresh]);
     setActiveTabId(fresh.id);
@@ -599,6 +844,7 @@ export function LiveBrowserPreview({
     setFindQuery('');
     setFindBarOpen(false);
     setReaderActive(false);
+    setCookieDismissedUrls({});
     setBurnMessage('Session cookies, cache, and tabs wiped.');
     window.setTimeout(() => setBurnMessage(null), 2200);
   };
@@ -662,7 +908,7 @@ export function LiveBrowserPreview({
               : undefined
           }
         >
-          {m['ad-tracker-shield'] && (
+          {isAdShieldActive && (
             <span
               title="Ad & Tracker Shield active"
               className="inline-flex items-center gap-0.5 text-[11px] font-mono text-[#16A34A] shrink-0"
@@ -686,6 +932,20 @@ export function LiveBrowserPreview({
             placeholder={`Search ${SEARCH_ENGINES[activeSearchEngine].name} or URL`}
             className="w-full min-w-0 bg-transparent text-xs font-mono focus:outline-none truncate"
           />
+          <button
+            type="button"
+            onClick={handleToggleCurrentBookmark}
+            aria-label={isCurrentPageBookmarked ? 'Remove bookmark' : 'Bookmark page'}
+            title={isCurrentPageBookmarked ? 'Saved in Bookmarks' : 'Save Bookmark'}
+            style={isCurrentPageBookmarked ? { color: effectiveAccent } : undefined}
+            className="opacity-75 hover:opacity-100 cursor-pointer shrink-0"
+          >
+            <Bookmark
+              className="w-3.5 h-3.5"
+              fill={isCurrentPageBookmarked ? 'currentColor' : 'none'}
+              aria-hidden="true"
+            />
+          </button>
           <button
             type="button"
             onClick={() => navigateTo(activeTab.url)}
@@ -945,9 +1205,13 @@ export function LiveBrowserPreview({
           className={`px-4 py-1.5 flex items-center justify-between text-[11px] font-mono tabular-nums select-none ${
             effectiveTheme === 'light'
               ? 'bg-white text-[#0F172A]'
-              : effectiveTheme === 'amoled'
-                ? 'bg-black text-white'
-                : 'bg-[#0F172A] text-white'
+              : effectiveTheme === 'sepia'
+                ? 'bg-[#F5EFE2] text-[#2C2416]'
+                : effectiveTheme === 'midnight'
+                  ? 'bg-[#0B132B] text-[#E2E8F0]'
+                  : effectiveTheme === 'amoled'
+                    ? 'bg-black text-white'
+                    : 'bg-[#0F172A] text-white'
           }`}
         >
           <span>14:40</span>
@@ -998,12 +1262,14 @@ export function LiveBrowserPreview({
         {/* Main WebView Viewport */}
         <div
           className={`relative flex-1 overflow-y-auto modula-page-surface transition-colors ${pageSurfaceBg} ${
-            m['dyslexia-font'] ? 'tracking-wide leading-relaxed' : ''
-          } ${m['serif-article-font'] ? 'font-serif' : ''}`}
+            m['dyslexia-font'] || isFocusReadExtActive ? 'tracking-wide leading-relaxed' : ''
+          } ${m['serif-article-font'] ? 'font-serif' : ''} ${
+            isOutlineExtActive ? '[&_*]:outline [&_*]:outline-1 [&_*]:outline-sky-400/50' : ''
+          } ${m['link-underline-force'] ? '[&_a]:underline [&_button]:underline-offset-2' : ''}`}
           style={{
             fontSize: `${activeFontScale}%`,
             filter: [
-              m['blue-light-filter'] ? 'sepia(0.22)' : '',
+              m['blue-light-filter'] || isSepiaExtActive ? 'sepia(0.24)' : '',
               m['grayscale-focus'] ? 'grayscale(1)' : '',
               m['high-contrast-web'] ? 'contrast(1.15)' : '',
               m['oled-dimmer'] ? 'brightness(0.78)' : '',
@@ -1129,27 +1395,36 @@ export function LiveBrowserPreview({
               {m['speed-dial'] ? (
                 <div data-testid="preview-speed-dial" className="space-y-3">
                   <div className="flex items-center justify-between text-[11px] opacity-60">
-                    <span className="font-medium">Speed Dial</span>
-                    <span className="text-[10px]">.demo links preview-only</span>
+                    <span className="font-medium">
+                      Speed Dial{savedBookmarks.length > 0 ? ` (${savedBookmarks.length} saved)` : ''}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSettingsTab('bookmarks');
+                        setSettingsOpen(true);
+                      }}
+                      style={{ color: effectiveAccent }}
+                      className="text-[10px] font-semibold hover:underline cursor-pointer"
+                    >
+                      Manage Bookmarks
+                    </button>
                   </div>
                   <div className="grid grid-cols-2 gap-2.5">
-                    {config.shortcuts.map((sc) => (
+                    {[
+                      ...savedBookmarks,
+                      ...config.shortcuts.filter(
+                        (sc) => !savedBookmarks.some((b) => b.url.toLowerCase() === sc.url.toLowerCase())
+                      ),
+                    ].map((sc) => (
                       <button
                         key={sc.id}
                         type="button"
                         onClick={() => navigateTo(sc.url)}
                         className={`border text-left transition-all duration-150 cursor-pointer ${
                           isAuroraUi
-                            ? `p-3.5 rounded-2xl shadow-xs hover:-translate-y-0.5 ${
-                                pageDark
-                                  ? 'bg-[#111827]/85 border-white/10 hover:border-white/20'
-                                  : 'bg-white border-[#E2E8F0] hover:border-[#94A3B8]'
-                              }`
-                            : `p-3 ${effectiveRadius} ${
-                                pageDark
-                                  ? 'bg-[#111827]/90 border-[#1F2937] hover:border-[#374151]'
-                                  : 'bg-[#F8FAFC] border-[#E2E8F0] hover:border-[#CBD5E1]'
-                              }`
+                            ? `p-3.5 rounded-2xl shadow-xs hover:-translate-y-0.5 ${cardSurfaceCls}`
+                            : `p-3 ${effectiveRadius} ${cardSurfaceCls}`
                         }`}
                       >
                         <span
@@ -1210,14 +1485,54 @@ export function LiveBrowserPreview({
                 readerActive ? 'max-w-[34ch] mx-auto font-serif leading-relaxed' : ''
               }`}
             >
-              {/* Sponsored Ad Banner — AUTOMATICALLY STRIPPED WHEN AD SHIELD IS ON! */}
-              {!readerActive && !m['ad-tracker-shield'] && (
+              {/* Sponsored Ad Banner — AUTOMATICALLY STRIPPED WHEN AD SHIELD OR UBLOCK IS ON */}
+              {!readerActive && !isAdShieldActive && (
                 <div
                   data-testid="preview-ad-banner"
                   className="p-3 rounded-lg bg-[#FEF3C7] border border-[#F59E0B]/40 text-[#92400E] text-[11px]"
                 >
                   <div className="font-semibold">Ad Banner (Unblocked)</div>
                   <p className="mt-0.5">{currentDemoPage.adBannerText}</p>
+                </div>
+              )}
+
+              {/* Cookie Consent Banner — AUTOMATICALLY ZAPPED WHEN COOKIE BANNER ZAPPER IS ON */}
+              {!readerActive && !isCookieZapActive && !cookieDismissedUrls[currentDemoPage.url] && (
+                <div
+                  data-testid="preview-cookie-banner"
+                  className={`p-3 rounded-lg border text-[11px] space-y-2 ${cardSurfaceCls}`}
+                >
+                  <div className="font-semibold">Cookie Consent Notice</div>
+                  <p className="opacity-75">
+                    This site uses tracking cookies for ad personalization. Enable Cookie Banner Zapper to auto-reject and hide banners.
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCookieDismissedUrls((prev) => ({
+                          ...prev,
+                          [currentDemoPage.url]: true,
+                        }))
+                      }
+                      className="px-2.5 py-1 rounded border border-current/20 text-[10px] font-semibold cursor-pointer"
+                    >
+                      Reject All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCookieDismissedUrls((prev) => ({
+                          ...prev,
+                          [currentDemoPage.url]: true,
+                        }))
+                      }
+                      style={{ backgroundColor: effectiveAccent }}
+                      className="px-2.5 py-1 rounded text-[10px] font-semibold text-white cursor-pointer"
+                    >
+                      Accept Cookies
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -1241,6 +1556,9 @@ export function LiveBrowserPreview({
               <header className="space-y-1.5">
                 <div className="text-[11px] font-mono opacity-60">
                   {currentDemoPage.domain} · {currentDemoPage.readTime}
+                  {m['page-word-counter']
+                    ? ` · ${currentDemoPage.sections.reduce((acc, s) => acc + s.body.split(/\s+/).length, 0)} words`
+                    : ''}
                 </div>
                 <h1 className="font-display text-lg font-bold leading-snug">
                   {highlightMatches(currentDemoPage.title, findQuery)}
@@ -1250,24 +1568,33 @@ export function LiveBrowserPreview({
                 </p>
               </header>
 
-              {/* Engine Optimization Summary inside page */}
+              {/* Engine Optimization & Active Extensions Summary inside page */}
               {!readerActive && (
                 <div
-                  className={`p-2.5 border text-[11px] font-mono tabular-nums flex flex-wrap gap-x-2 gap-y-1 ${effectiveRadius} ${
-                    pageDark
-                      ? 'bg-[#111827] border-[#1F2937]'
-                      : 'bg-[#F8FAFC] border-[#E2E8F0]'
-                  }`}
+                  className={`p-2.5 border text-[11px] font-mono tabular-nums space-y-1.5 ${effectiveRadius} ${cardSurfaceCls}`}
                 >
-                  <span>
-                    {m['ad-tracker-shield']
-                      ? `${currentDemoPage.trackerCount} trackers blocked`
-                      : `${currentDemoPage.trackerCount} trackers running`}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>{m['script-lite'] ? 'JS Diet ON' : 'Full JS'}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>{m['image-lazy'] ? 'Lazy Media' : 'Eager Media'}</span>
+                  <div className="flex flex-wrap gap-x-2 gap-y-1">
+                    <span className={isAdShieldActive ? 'text-[#16A34A] font-semibold' : ''}>
+                      {isAdShieldActive
+                        ? `${currentDemoPage.trackerCount} ads/trackers blocked`
+                        : `${currentDemoPage.trackerCount} trackers running`}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className={isCookieZapActive ? 'text-[#16A34A] font-semibold' : ''}>
+                      {isCookieZapActive ? 'Cookie Zapper ON' : 'Cookie Popups ON'}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{m['script-lite'] ? 'JS Diet ON' : 'Full JS'}</span>
+                  </div>
+                  {activeEnabledExtensions.length > 0 && (
+                    <div
+                      data-testid="preview-active-extensions"
+                      className="pt-1 border-t border-current/10 text-[10px] opacity-85 truncate"
+                    >
+                      Active Extensions ({activeEnabledExtensions.length}):{' '}
+                      {activeEnabledExtensions.map((e) => e.name).join(', ')}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1573,6 +1900,7 @@ export function LiveBrowserPreview({
                 {(
                   [
                     { id: 'general', label: 'General' },
+                    { id: 'bookmarks', label: `Bookmarks (${savedBookmarks.length})` },
                     { id: 'modules', label: `Modules (${metrics.enabledCount})` },
                     { id: 'store', label: 'Ext Store' },
                     { id: 'updates', label: 'Updates' },
@@ -1599,19 +1927,24 @@ export function LiveBrowserPreview({
                 {settingsTab === 'general' && (
                   <>
                     <div className="space-y-1.5">
-                      <div className="text-[11px] font-semibold opacity-75">Theme</div>
+                      <div className="text-[11px] font-semibold opacity-75">Theme (5 Palettes)</div>
                       <div className="grid grid-cols-3 gap-1.5">
-                        {(['light', 'graphite', 'amoled'] as BrowserThemeMode[]).map((t) => (
+                        {THEME_OPTIONS.map((t) => (
                           <button
-                            key={t}
+                            key={t.id}
                             type="button"
-                            onClick={() => setLocalThemeOverride(t)}
-                            style={effectiveTheme === t ? { borderColor: effectiveAccent } : undefined}
-                            className={`py-1.5 rounded-md border text-[11px] capitalize cursor-pointer ${
-                              effectiveTheme === t ? 'font-semibold' : 'border-current/15 opacity-75'
+                            onClick={() => setLocalThemeOverride(t.id)}
+                            style={effectiveTheme === t.id ? { borderColor: effectiveAccent } : undefined}
+                            className={`py-1.5 px-2 rounded-md border text-[11px] flex items-center gap-1.5 cursor-pointer ${
+                              effectiveTheme === t.id ? 'font-semibold' : 'border-current/15 opacity-80'
                             }`}
                           >
-                            {t}
+                            <span
+                              className="w-2.5 h-2.5 rounded-full border border-current/25 shrink-0"
+                              style={{ backgroundColor: t.swatch }}
+                              aria-hidden="true"
+                            />
+                            <span className="truncate">{t.label}</span>
                           </button>
                         ))}
                       </div>
@@ -1674,6 +2007,99 @@ export function LiveBrowserPreview({
                       />
                     </div>
                   </>
+                )}
+
+                {settingsTab === 'bookmarks' && (
+                  <div className="space-y-3">
+                    <div className={`p-2.5 border border-current/15 space-y-2 ${isAuroraUi ? 'rounded-xl' : 'rounded-lg'}`}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold">Add Bookmark</span>
+                        {activeTab.url !== 'modula://start' && (
+                          <button
+                            type="button"
+                            onClick={() => handleSaveBookmark(activeTab.title, activeTab.url)}
+                            style={{ color: effectiveAccent }}
+                            className="text-[10px] font-semibold hover:underline cursor-pointer"
+                          >
+                            Save Current Page
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        type="text"
+                        value={bookmarkTitleInput}
+                        onChange={(e) => setBookmarkTitleInput(e.target.value)}
+                        placeholder="Title (optional — auto-fills from domain)"
+                        className={`w-full px-2.5 py-1.5 border text-[11px] ${
+                          isAuroraUi ? 'rounded-lg' : 'rounded-md'
+                        } ${chromeInputBg}`}
+                      />
+                      <input
+                        type="text"
+                        value={bookmarkUrlInput}
+                        onChange={(e) => setBookmarkUrlInput(e.target.value)}
+                        placeholder="https://wikipedia.org"
+                        className={`w-full px-2.5 py-1.5 border text-[11px] font-mono ${
+                          isAuroraUi ? 'rounded-lg' : 'rounded-md'
+                        } ${chromeInputBg}`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleSaveBookmark(bookmarkTitleInput, bookmarkUrlInput);
+                          setBookmarkTitleInput('');
+                          setBookmarkUrlInput('');
+                        }}
+                        style={{ backgroundColor: effectiveAccent }}
+                        className={`w-full py-1.5 text-[11px] font-semibold text-white cursor-pointer ${
+                          isAuroraUi ? 'rounded-lg' : 'rounded-md'
+                        }`}
+                      >
+                        Save Bookmark
+                      </button>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-semibold opacity-75">
+                        Saved Bookmarks ({savedBookmarks.length})
+                      </div>
+                      {savedBookmarks.length === 0 ? (
+                        <p className="text-[10px] opacity-65">
+                          No bookmarks saved yet. Tap the Bookmark icon in the address bar or add one above.
+                        </p>
+                      ) : (
+                        savedBookmarks.map((bm) => (
+                          <div
+                            key={bm.id}
+                            className={`p-2.5 border border-current/15 flex items-center justify-between gap-2 ${
+                              isAuroraUi ? 'rounded-xl' : 'rounded-lg'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => navigateTo(bm.url)}
+                              className="min-w-0 flex-1 text-left cursor-pointer group"
+                            >
+                              <div className="text-[11px] font-semibold truncate group-hover:underline">
+                                {bm.title}
+                              </div>
+                              <div className="text-[10px] font-mono opacity-60 truncate">
+                                {bm.url}
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteBookmark(bm.url)}
+                              aria-label={`Delete bookmark ${bm.title}`}
+                              className="p-1 text-[#DC2626] cursor-pointer shrink-0"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
                 )}
 
                 {settingsTab === 'modules' && (
@@ -1909,6 +2335,31 @@ export function LiveBrowserPreview({
                         />
 
                         <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+                          {(
+                            [
+                              { id: 'all', label: 'All Sources' },
+                              { id: 'chrome-web-store', label: 'Chrome Web Store' },
+                              { id: 'modula', label: 'Modula Store' },
+                            ] as const
+                          ).map((src) => {
+                            const sel = storeSourceFilter === src.id;
+                            return (
+                              <button
+                                key={src.id}
+                                type="button"
+                                onClick={() => setStoreSourceFilter(src.id)}
+                                style={sel ? { backgroundColor: effectiveAccent, color: '#FFFFFF' } : undefined}
+                                className={`px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap border cursor-pointer ${
+                                  isAuroraUi ? 'rounded-lg' : 'rounded'
+                                } ${sel ? 'border-transparent' : 'border-current/15 opacity-80'}`}
+                              >
+                                {src.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
                           {EXTENSION_CATEGORIES.map((cat) => {
                             const sel = storeCategory === cat.id;
                             return (
@@ -1925,6 +2376,35 @@ export function LiveBrowserPreview({
                               </button>
                             );
                           })}
+                        </div>
+
+                        {/* Install ANY Chrome Web Store Extension by URL or 32-char ID */}
+                        <div className={`p-2.5 border border-current/15 space-y-1.5 ${isAuroraUi ? 'rounded-xl' : 'rounded-lg'}`}>
+                          <div className="text-[10px] font-semibold">
+                            Get Chrome Web Store Extension (URL or ID)
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={chromeStoreInput}
+                              onChange={(e) => setChromeStoreInput(e.target.value)}
+                              placeholder="Paste chromewebstore.google.com link or ID..."
+                              className={`flex-1 min-w-0 px-2 py-1 border text-[10px] font-mono ${
+                                isAuroraUi ? 'rounded-lg' : 'rounded'
+                              } ${chromeInputBg}`}
+                            />
+                            <button
+                              type="button"
+                              disabled={isFetchingChromeExt}
+                              onClick={() => void handleInstallChromeExtensionByInput()}
+                              style={{ backgroundColor: effectiveAccent }}
+                              className={`px-2.5 py-1 text-[10px] font-semibold text-white whitespace-nowrap cursor-pointer disabled:opacity-60 ${
+                                isAuroraUi ? 'rounded-lg' : 'rounded'
+                              }`}
+                            >
+                              {isFetchingChromeExt ? 'Fetching...' : 'Fetch CRX'}
+                            </button>
+                          </div>
                         </div>
 
                         {/* Installed Extensions (stored locally) */}
@@ -2033,12 +2513,15 @@ export function LiveBrowserPreview({
                             (registryManifest?.extensions ?? buildRegistryManifest().extensions)
                               .filter((e) => {
                                 if (installedExtensions.some((inst) => inst.id === e.id)) return false;
+                                if (storeSourceFilter === 'chrome-web-store' && e.source !== 'chrome-web-store') return false;
+                                if (storeSourceFilter === 'modula' && e.source === 'chrome-web-store') return false;
                                 if (storeCategory !== 'all' && e.category !== storeCategory) return false;
                                 const q = storeSearch.trim().toLowerCase();
                                 return (
                                   !q ||
                                   e.name.toLowerCase().includes(q) ||
-                                  e.description.toLowerCase().includes(q)
+                                  e.description.toLowerCase().includes(q) ||
+                                  (e.chromeStoreId ? e.chromeStoreId.includes(q) : false)
                                 );
                               })
                               .map((ext) => {
@@ -2055,10 +2538,10 @@ export function LiveBrowserPreview({
                                       <div className="text-[10px] opacity-65 line-clamp-2">
                                         {ext.description}
                                       </div>
-                                      <div className="text-[9px] font-mono opacity-60 mt-0.5 flex items-center gap-1">
+                                      <div className="text-[9px] font-mono opacity-60 mt-0.5 flex items-center gap-1 flex-wrap">
                                         <Star className="w-2.5 h-2.5 inline text-amber-400" aria-hidden="true" />
                                         <span>
-                                          {ext.rating} · {ext.author} · {ext.sizeKb.toFixed(1)} KB
+                                          {ext.rating} · {ext.source === 'chrome-web-store' ? 'Chrome Store' : ext.author} · {ext.sizeKb.toFixed(1)} KB
                                         </span>
                                       </div>
                                     </div>

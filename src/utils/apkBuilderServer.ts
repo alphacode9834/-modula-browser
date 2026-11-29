@@ -34,7 +34,7 @@ export interface ToolchainStatus {
   platform: string;
 }
 
-const ALLOWED_THEMES = new Set<BrowserThemeMode>(['light', 'graphite', 'amoled']);
+const ALLOWED_THEMES = new Set<BrowserThemeMode>(['light', 'sepia', 'graphite', 'midnight', 'amoled']);
 const ALLOWED_RADII = new Set<CornerRadiusPreset>(['sharp', 'balanced', 'pill']);
 const ALLOWED_DENSITIES = new Set<DensityPreset>(['compact', 'standard', 'comfortable']);
 const ALLOWED_PLATFORMS = new Set<TargetPlatform>(['android', 'windows', 'linux']);

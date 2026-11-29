@@ -80,6 +80,9 @@ export interface BrowserExtension {
   installed: boolean;
   enabled: boolean;
   builtIn?: boolean;
+  source?: 'modula' | 'chrome-web-store' | 'admin';
+  chromeStoreId?: string;
+  storeUrl?: string;
   script: string;
 }
 
@@ -111,7 +114,7 @@ export type PresetId = 'bare-metal' | 'balanced' | 'max-custom' | 'minimal-focus
 
 export type SearchEngineId = 'duckduckgo' | 'google' | 'brave' | 'startpage' | 'kagi';
 
-export type BrowserThemeMode = 'light' | 'graphite' | 'amoled';
+export type BrowserThemeMode = 'light' | 'sepia' | 'graphite' | 'midnight' | 'amoled';
 
 export type CornerRadiusPreset = 'sharp' | 'balanced' | 'pill';
 

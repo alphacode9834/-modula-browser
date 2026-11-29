@@ -165,14 +165,16 @@ export function CustomizePanel({
         <div className={!themeModuleEnabled ? 'opacity-50 pointer-events-none space-y-5' : 'space-y-5'}>
           {/* Theme Mode */}
           <div>
-            <span className="block text-xs font-medium text-[#334155] mb-2">Surface Palette</span>
-            <div className="grid grid-cols-3 gap-2">
+            <span className="block text-xs font-medium text-[#334155] mb-2">Surface Palette (5 Themes)</span>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
               {(
                 [
-                  { id: 'light', label: 'Studio Light', desc: '#FFFFFF' },
-                  { id: 'graphite', label: 'Graphite Dark', desc: '#0F172A' },
-                  { id: 'amoled', label: 'AMOLED Black', desc: '#000000' },
-                ] as Array<{ id: BrowserThemeMode; label: string; desc: string }>
+                  { id: 'light', label: 'Studio Light', desc: '#FFFFFF', bg: '#FFFFFF', bar: '#F1F5F9', border: '#CBD5E1' },
+                  { id: 'sepia', label: 'Warm Paper', desc: '#F7F1E3', bg: '#F7F1E3', bar: '#EDE3CE', border: '#D6C7A9' },
+                  { id: 'graphite', label: 'Graphite Dark', desc: '#0F172A', bg: '#0F172A', bar: '#1E293B', border: '#334155' },
+                  { id: 'midnight', label: 'Midnight Navy', desc: '#091124', bg: '#091124', bar: '#12203E', border: '#243B67' },
+                  { id: 'amoled', label: 'AMOLED Black', desc: '#000000', bg: '#000000', bar: '#0D0D10', border: '#262626' },
+                ] as Array<{ id: BrowserThemeMode; label: string; desc: string; bg: string; bar: string; border: string }>
               ).map((mode) => {
                 const active = config.themeMode === mode.id;
                 return (
@@ -181,14 +183,22 @@ export function CustomizePanel({
                     type="button"
                     onClick={() => onUpdateConfig({ themeMode: mode.id })}
                     aria-pressed={active}
-                    className={`p-3 rounded-lg border text-left transition-colors cursor-pointer ${
+                    className={`p-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
                       active
-                        ? 'border-[#2563EB] bg-[#EFF6FF]/60'
+                        ? 'border-[#2563EB] bg-[#EFF6FF]/70 ring-1 ring-[#2563EB]/25'
                         : 'border-[#E4E7EC] hover:border-[#CBD5E1]'
                     }`}
                   >
-                    <div className="text-xs font-semibold text-[#0F172A]">{mode.label}</div>
-                    <div className="text-[11px] font-mono text-[#64748B] mt-0.5">{mode.desc}</div>
+                    <div
+                      className="h-5 w-full rounded border mb-2 flex items-center px-1.5 gap-1"
+                      style={{ backgroundColor: mode.bg, borderColor: mode.border }}
+                      aria-hidden="true"
+                    >
+                      <span className="h-2 flex-1 rounded-xs" style={{ backgroundColor: mode.bar }} />
+                      <span className="w-2 h-2 rounded-full" style={{ backgroundColor: config.accentColor }} />
+                    </div>
+                    <div className="text-xs font-semibold text-[#0F172A] truncate">{mode.label}</div>
+                    <div className="text-[10px] font-mono text-[#64748B] mt-0.5">{mode.desc}</div>
                   </button>
                 );
               })}

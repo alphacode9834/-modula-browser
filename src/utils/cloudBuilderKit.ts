@@ -3,7 +3,9 @@ import { BROWSER_MODULES, BUILTIN_EXTENSIONS } from '../data/modules.ts';
 import { MODULA_LAUNCHER_ICON_PNG_B64 } from './modulaIconData.ts';
 import {
   BROWSER_RELEASE_UPDATE,
+  CHROME_WEB_STORE_EXTENSIONS,
   DEFAULT_REGISTRY_BASE_URL,
+  DEFAULT_SITE_CONFIG,
   buildRegistryManifest,
   calculateExtensionSizeKb,
   calculateModuleSizeKb,
@@ -28,6 +30,7 @@ function encodeUtf8Base64(str: string): string {
 const ALL_MODULE_IDS_JS = JSON.stringify(BROWSER_MODULES.map((m) => m.id));
 const REGISTRY_MANIFEST_B64 = encodeUtf8Base64(JSON.stringify(buildRegistryManifest()));
 const BROWSER_RELEASE_JSON = JSON.stringify(BROWSER_RELEASE_UPDATE);
+const DEFAULT_SITE_CONFIG_JSON = JSON.stringify(DEFAULT_SITE_CONFIG);
 const MODULES_CATALOG_B64 = encodeUtf8Base64(
   JSON.stringify(
     BROWSER_MODULES.map((m) => ({
@@ -43,45 +46,58 @@ const MODULES_CATALOG_B64 = encodeUtf8Base64(
   )
 );
 const EXTENSIONS_CATALOG_B64 = encodeUtf8Base64(
-  JSON.stringify(
-    BUILTIN_EXTENSIONS.map((ext) => ({
+  JSON.stringify([
+    ...CHROME_WEB_STORE_EXTENSIONS,
+    ...BUILTIN_EXTENSIONS.map((ext) => ({
       ...ext,
+      source: 'modula',
       sizeKb: calculateExtensionSizeKb(ext),
-    }))
-  )
+    })),
+  ])
 );
 
 export const CLOUDFLARE_WORKER_SOURCE = `/**
- * Modula Free Cloud APK Builder — Cloudflare Worker Bridge
+ * Modula Free Cloud APK Builder, Online Registry & Admin Control Center — Cloudflare Worker
  *
- * Keeps your GitHub token strictly on Cloudflare (never exposed in your HTML).
+ * Keeps your GitHub token & Admin PIN strictly on Cloudflare (never exposed in public HTML).
  * Required Cloudflare Worker Secrets / Environment Variables:
- *   - GITHUB_TOKEN    (Secret: Fine-grained PAT with Actions: Read & Write, Contents: Read & Write on your builder repo)
- *   - GITHUB_REPO     (Variable: e.g. "your-username/modula-apk-builder")
+ *   - GITHUB_TOKEN    (Secret: Fine-grained PAT with Actions: Read & Write, Contents: Read & Write)
+ *   - GITHUB_REPO     (Variable: e.g. "alphacode9834/your-repo-name")
+ *   - ADMIN_PIN       (Secret: Encrypted admin PIN for /admin.html control center)
  * Optional:
- *   - ALLOWED_ORIGIN  (Variable: e.g. "https://your-site.bonto.page" — defaults to "*" for public builder)
+ *   - ALLOWED_ORIGIN  (Variable: e.g. "https://alphacode9834.github.io" — comma-separated list for Admin CORS)
+ *   - ADMIN_SESSION_SECRET (Secret: optional custom HMAC signing key)
  */
 
 const BUILD_ID_RE = /^[a-z0-9]{10,20}$/;
 const PACKAGE_ID_RE = /^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$/;
 const APP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,31}$/;
 const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
-const ALLOWED_THEMES = new Set(['light', 'graphite', 'amoled']);
+const CHROME_EXT_ID_RE = /^[a-p]{32}$/;
+const SAFE_ID_RE = /^[a-z0-9][a-z0-9-]{1,47}$/;
+const ALLOWED_THEMES = new Set(['light', 'sepia', 'graphite', 'midnight', 'amoled']);
 const ALLOWED_RADII = new Set(['sharp', 'balanced', 'pill']);
 const ALLOWED_DENSITIES = new Set(['compact', 'standard', 'comfortable']);
 const ALLOWED_SEARCH = new Set(['duckduckgo', 'google', 'brave', 'startpage', 'kagi']);
+const ALLOWED_EXT_CATEGORIES = new Set(['privacy', 'reading', 'media', 'utility', 'developer']);
+const ALLOWED_PLACEMENTS = new Set(['header-strip', 'sidebar-card', 'footer-banner']);
 const MODULE_IDS = ${ALL_MODULE_IDS_JS};
 const BROWSER_RELEASE_UPDATE = ${BROWSER_RELEASE_JSON};
+const DEFAULT_SITE_CONFIG = ${DEFAULT_SITE_CONFIG_JSON};
 const REGISTRY_MANIFEST_B64 = '${REGISTRY_MANIFEST_B64}';
 const MODULES_PACKAGES_B64 = '${MODULES_CATALOG_B64}';
 const EXTENSIONS_PACKAGES_B64 = '${EXTENSIONS_CATALOG_B64}';
+const LIVE_REGISTRY_FILE = 'data/live-registry.json';
+const SESSION_TTL_MS = 4 * 60 * 60 * 1000;
 
 let cachedManifest = null;
 let cachedModulePackages = null;
 let cachedExtensionPackages = null;
+let liveRegistryCache = { loadedAt: 0, sha: null, data: null };
+const adminLoginAttempts = new Map();
 
 function fromBase64Utf8(b64) {
-  const binary = atob(b64);
+  const binary = atob(String(b64).replace(/\\s+/g, ''));
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
@@ -110,9 +126,33 @@ function getExtensionPackages() {
   return cachedExtensionPackages;
 }
 
-function corsHeaders(request, env) {
-  const configured = (env.ALLOWED_ORIGIN || '').trim();
-  const origin = configured || '*';
+function corsHeaders(request, env, isAdminRoute = false) {
+  const reqOrigin = (request.headers.get('Origin') || '').trim();
+  const configuredList = (env.ALLOWED_ORIGIN || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\\/+$/, ''))
+    .filter(Boolean);
+
+  if (isAdminRoute) {
+    const allowed = new Set([
+      'https://alphacode9834.github.io',
+      'http://localhost:3000',
+      ...configuredList,
+    ]);
+    const matchedOrigin = reqOrigin && allowed.has(reqOrigin.replace(/\\/+$/, '')) ? reqOrigin : '';
+    const headers = {
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Vary': 'Origin',
+      'Cache-Control': 'no-store',
+    };
+    if (matchedOrigin) {
+      headers['Access-Control-Allow-Origin'] = matchedOrigin;
+    }
+    return headers;
+  }
+
+  const origin = configuredList[0] || '*';
   return {
     'Access-Control-Allow-Origin': origin,
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
@@ -122,14 +162,300 @@ function corsHeaders(request, env) {
   };
 }
 
-function jsonResponse(data, status, request, env) {
+function jsonResponse(data, status, request, env, isAdminRoute = false) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
-      ...corsHeaders(request, env),
+      ...corsHeaders(request, env, isAdminRoute),
     },
   });
+}
+
+function sanitizeSafeUrl(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim().slice(0, 512);
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.toString();
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+function parseChromeStoreId(rawInput) {
+  if (typeof rawInput !== 'string') return null;
+  const trimmed = rawInput.trim();
+  if (CHROME_EXT_ID_RE.test(trimmed)) return trimmed;
+  const m = trimmed.match(/(?:\\/detail\\/(?:[^/?#]+\\/)?|[?&]id=)([a-p]{32})(?:[/?#]|$)/i);
+  if (m && CHROME_EXT_ID_RE.test(m[1].toLowerCase())) return m[1].toLowerCase();
+  const fb = trimmed.match(/\\b([a-p]{32})\\b/);
+  return fb ? fb[1] : null;
+}
+
+function decodeHtmlEntities(str) {
+  return String(str || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/\\s+/g, ' ')
+    .trim();
+}
+
+function defaultLiveRegistry() {
+  return {
+    release: BROWSER_RELEASE_UPDATE,
+    customExtensions: [],
+    siteConfig: DEFAULT_SITE_CONFIG,
+  };
+}
+
+function normalizeLiveRegistry(raw) {
+  const def = defaultLiveRegistry();
+  if (!raw || typeof raw !== 'object') return def;
+  const sc = raw.siteConfig && typeof raw.siteConfig === 'object' ? raw.siteConfig : {};
+  return {
+    release: raw.release && raw.release.latestVersion ? raw.release : def.release,
+    customExtensions: Array.isArray(raw.customExtensions) ? raw.customExtensions : [],
+    siteConfig: {
+      ...def.siteConfig,
+      ...sc,
+      announcementBar: {
+        ...def.siteConfig.announcementBar,
+        ...(sc.announcementBar || {}),
+      },
+      adSpaces:
+        Array.isArray(sc.adSpaces) && sc.adSpaces.length > 0
+          ? sc.adSpaces
+          : def.siteConfig.adSpaces,
+      popup: {
+        ...def.siteConfig.popup,
+        ...(sc.popup || {}),
+      },
+    },
+  };
+}
+
+async function loadLiveRegistry(env, forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && liveRegistryCache.data && now - liveRegistryCache.loadedAt < 30000) {
+    return liveRegistryCache;
+  }
+  if (!env.GITHUB_TOKEN || !env.GITHUB_REPO) {
+    return { loadedAt: now, sha: null, data: defaultLiveRegistry() };
+  }
+  try {
+    const branch = (env.GITHUB_BRANCH || 'main').trim();
+    const res = await ghFetch(env, \`/contents/\${LIVE_REGISTRY_FILE}?ref=\${encodeURIComponent(branch)}\`);
+    if (res.ok) {
+      const file = await res.json();
+      const parsed = JSON.parse(fromBase64Utf8(file.content || ''));
+      liveRegistryCache = {
+        loadedAt: now,
+        sha: file.sha || null,
+        data: normalizeLiveRegistry(parsed),
+      };
+      return liveRegistryCache;
+    }
+  } catch {
+    // Fall back cleanly to built-in defaults
+  }
+  const fallback = liveRegistryCache.data || defaultLiveRegistry();
+  return { loadedAt: now, sha: liveRegistryCache.sha, data: fallback };
+}
+
+async function saveLiveRegistry(env, nextData, commitMessage) {
+  const branch = (env.GITHUB_BRANCH || 'main').trim();
+  const current = await loadLiveRegistry(env, true);
+  const body = {
+    message: commitMessage,
+    content: toBase64Utf8(JSON.stringify(nextData, null, 2) + '\\n'),
+    branch,
+  };
+  if (current.sha) {
+    body.sha = current.sha;
+  }
+  const res = await ghFetch(env, \`/contents/\${LIVE_REGISTRY_FILE}\`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(\`GitHub write failed (\${res.status}): \${errText.slice(0, 180)}\`);
+  }
+  const saved = await res.json();
+  liveRegistryCache = {
+    loadedAt: Date.now(),
+    sha: saved?.content?.sha || current.sha,
+    data: normalizeLiveRegistry(nextData),
+  };
+  return liveRegistryCache.data;
+}
+
+function buildMergedManifest(liveData) {
+  const base = getManifest();
+  const seen = new Set();
+  const extensions = [];
+  for (const ext of liveData.customExtensions || []) {
+    if (!ext || !ext.id || seen.has(ext.id)) continue;
+    seen.add(ext.id);
+    extensions.push({
+      id: ext.id,
+      name: ext.name,
+      category: ext.category,
+      author: ext.author,
+      rating: ext.rating || '4.9',
+      description: ext.description,
+      version: ext.version,
+      latestVersion: ext.latestVersion || ext.version,
+      sizeKb: Number(ext.sizeKb) || 2.0,
+      source: ext.source || 'admin',
+      chromeStoreId: ext.chromeStoreId,
+      storeUrl: ext.storeUrl,
+    });
+  }
+  for (const ext of base.extensions || []) {
+    if (!ext || !ext.id || seen.has(ext.id)) continue;
+    seen.add(ext.id);
+    extensions.push(ext);
+  }
+  return {
+    release: liveData.release || base.release,
+    modules: base.modules,
+    extensions,
+    siteConfig: liveData.siteConfig || DEFAULT_SITE_CONFIG,
+  };
+}
+
+function buildChromeFallbackPkg(chromeStoreId, meta = {}) {
+  const name = (meta.name || \`Chrome Extension (\${chromeStoreId.slice(0, 8)})\`)
+    .replace(/\\s*-\\s*Chrome Web Store\\s*$/i, '')
+    .trim()
+    .slice(0, 64);
+  const description = (
+    meta.description ||
+    \`Chrome Web Store extension (\${chromeStoreId}) running through Modula MV3 compatibility bridge.\`
+  )
+    .trim()
+    .slice(0, 220);
+  const script = \`window.__modulaChromeExtensions=window.__modulaChromeExtensions||{};window.__modulaChromeExtensions[\${JSON.stringify(chromeStoreId)}]={name:\${JSON.stringify(name)},active:true};\`;
+  return {
+    id: \`cws-\${chromeStoreId}\`,
+    name,
+    category: 'utility',
+    author: meta.author || 'Chrome Web Store',
+    rating: '4.7',
+    description,
+    version: meta.version || '1.0.0',
+    latestVersion: meta.version || '1.0.0',
+    sizeKb: Number(Math.max(1.2, (name.length + description.length + script.length) / 1024 + 1.4).toFixed(1)),
+    builtIn: false,
+    source: 'chrome-web-store',
+    chromeStoreId,
+    storeUrl: \`https://chromewebstore.google.com/detail/\${chromeStoreId}\`,
+    script,
+  };
+}
+
+async function resolveChromeExtPackage(chromeId, liveData) {
+  const cleanId = String(chromeId || '').trim().toLowerCase();
+  if (!CHROME_EXT_ID_RE.test(cleanId)) return null;
+  const fromCustom = (liveData.customExtensions || []).find(
+    (e) => e.id === \`cws-\${cleanId}\` || e.chromeStoreId === cleanId
+  );
+  if (fromCustom) return fromCustom;
+  const fromBuiltIn = getExtensionPackages().find(
+    (e) => e.id === \`cws-\${cleanId}\` || e.chromeStoreId === cleanId
+  );
+  if (fromBuiltIn) return fromBuiltIn;
+
+  // Strictly hardcoded Chrome Web Store host + validated 32-char [a-p] ID
+  try {
+    const res = await fetch(\`https://chromewebstore.google.com/detail/\${cleanId}\`, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36',
+        Accept: 'text/html',
+      },
+      redirect: 'follow',
+    });
+    if (res.ok) {
+      const html = (await res.text()).slice(0, 120000);
+      const ogTitle = html.match(/<meta\\s+property="og:title"\\s+content="([^"]{1,140})"/i);
+      const titleTag = html.match(/<title>([^<]{1,140})<\\/title>/i);
+      const descMeta = html.match(/<meta\\s+(?:property="og:description"|name="description")\\s+content="([^"]{1,260})"/i);
+      const name = decodeHtmlEntities(ogTitle?.[1] || titleTag?.[1] || '');
+      const description = decodeHtmlEntities(descMeta?.[1] || '');
+      if (name && !/chrome web store$/i.test(name.trim())) {
+        return buildChromeFallbackPkg(cleanId, { name, description: description || undefined });
+      }
+    }
+  } catch {
+    // Fallback cleanly
+  }
+  return buildChromeFallbackPkg(cleanId);
+}
+
+function timingSafeEqualBytes(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+async function sha256Bytes(str) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+  return new Uint8Array(buf);
+}
+
+function toBase64Url(bytes) {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+}
+
+async function getAdminSigningKey(env) {
+  const secretSeed = (env.ADMIN_SESSION_SECRET || '').trim() || \`\${env.ADMIN_PIN || ''}::\${env.GITHUB_TOKEN || ''}\`;
+  const keyMaterial = await sha256Bytes(secretSeed);
+  return crypto.subtle.importKey('raw', keyMaterial, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+}
+
+async function signAdminBearer(env) {
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  const payload = toBase64Url(new TextEncoder().encode(JSON.stringify({ sub: 'modula-admin', exp: expiresAt, n: randomBuildId() })));
+  const key = await getAdminSigningKey(env);
+  const sigBuf = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload));
+  return { token: \`\${payload}.\${toBase64Url(new Uint8Array(sigBuf))}\`, expiresAt };
+}
+
+async function verifyAdminBearer(request, env) {
+  const adminPin = (env.ADMIN_PIN || '').trim();
+  if (!adminPin) return false;
+  const auth = request.headers.get('Authorization') || '';
+  if (!auth.startsWith('Bearer ')) return false;
+  const token = auth.slice(7).trim();
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payloadB64, sigB64] = parts;
+  const key = await getAdminSigningKey(env);
+  const expectedBuf = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payloadB64));
+  const expectedB64 = toBase64Url(new Uint8Array(expectedBuf));
+  if (!timingSafeEqualBytes(new TextEncoder().encode(sigB64), new TextEncoder().encode(expectedB64))) {
+    return false;
+  }
+  try {
+    const padded = payloadB64.replace(/-/g, '+').replace(/_/g, '/');
+    const parsed = JSON.parse(fromBase64Utf8(padded));
+    return parsed.sub === 'modula-admin' && typeof parsed.exp === 'number' && parsed.exp > Date.now();
+  } catch {
+    return false;
+  }
 }
 
 function sanitizeConfig(raw) {
@@ -227,24 +553,40 @@ async function ghFetch(env, apiPath, init = {}) {
 
 export default {
   async fetch(request, env) {
+    const url = new URL(request.url);
+    const isAdminRoute = url.pathname.startsWith('/admin');
+
     if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: corsHeaders(request, env) });
+      return new Response(null, { status: 204, headers: corsHeaders(request, env, isAdminRoute) });
     }
 
-    const url = new URL(request.url);
     const configured = Boolean(env.GITHUB_TOKEN && env.GITHUB_REPO);
 
     if (request.method === 'GET' && (url.pathname === '/' || url.pathname === '/health')) {
-      return jsonResponse({ ok: true, configured, service: 'modula-cloud-apk-builder', registryVersion: BROWSER_RELEASE_UPDATE.latestVersion }, 200, request, env);
+      const live = await loadLiveRegistry(env);
+      return jsonResponse({
+        ok: true,
+        configured,
+        adminConfigured: Boolean((env.ADMIN_PIN || '').trim()),
+        service: 'modula-cloud-apk-builder',
+        registryVersion: live.data.release.latestVersion,
+      }, 200, request, env);
     }
 
-    // Public On-Demand Online Module, Extension & Browser Update Registry (no secrets needed)
+    // Public On-Demand Online Module, Extension, Chrome Web Store & Site Config Registry
     if (request.method === 'GET' && url.pathname === '/registry/manifest') {
-      return jsonResponse(getManifest(), 200, request, env);
+      const live = await loadLiveRegistry(env);
+      return jsonResponse(buildMergedManifest(live.data), 200, request, env);
     }
 
     if (request.method === 'GET' && url.pathname === '/registry/browser-update') {
-      return jsonResponse(BROWSER_RELEASE_UPDATE, 200, request, env);
+      const live = await loadLiveRegistry(env);
+      return jsonResponse(live.data.release, 200, request, env);
+    }
+
+    if (request.method === 'GET' && url.pathname === '/registry/site-config') {
+      const live = await loadLiveRegistry(env);
+      return jsonResponse(live.data.siteConfig, 200, request, env);
     }
 
     const modPkgMatch = url.pathname.match(/^\\/registry\\/modules\\/([a-z0-9-]+)$/);
@@ -258,11 +600,298 @@ export default {
 
     const extPkgMatch = url.pathname.match(/^\\/registry\\/extensions\\/([a-z0-9-]+)$/);
     if (request.method === 'GET' && extPkgMatch) {
-      const ext = getExtensionPackages().find((e) => e.id === extPkgMatch[1]);
+      const live = await loadLiveRegistry(env);
+      const extId = extPkgMatch[1];
+      const custom = (live.data.customExtensions || []).find((e) => e.id === extId);
+      if (custom) {
+        return jsonResponse(custom, 200, request, env);
+      }
+      const ext = getExtensionPackages().find((e) => e.id === extId);
       if (!ext) {
         return jsonResponse({ error: 'Extension package not found.' }, 404, request, env);
       }
-      return jsonResponse({ ...ext, version: ext.latestVersion || ext.version, builtIn: true }, 200, request, env);
+      return jsonResponse({ ...ext, version: ext.latestVersion || ext.version }, 200, request, env);
+    }
+
+    const chromeMatch = url.pathname.match(/^\\/registry\\/chrome-ext\\/([a-p]{32})$/);
+    if (request.method === 'GET' && chromeMatch) {
+      const live = await loadLiveRegistry(env);
+      const pkg = await resolveChromeExtPackage(chromeMatch[1], live.data);
+      if (!pkg) {
+        return jsonResponse({ error: 'Invalid Chrome Web Store extension ID.' }, 400, request, env);
+      }
+      return jsonResponse(pkg, 200, request, env);
+    }
+
+    // PIN-Protected Admin Control Center API (strict non-wildcard CORS + server-side PIN check)
+    if (isAdminRoute) {
+      const adminPin = (env.ADMIN_PIN || '').trim();
+
+      if (request.method === 'GET' && url.pathname === '/admin/status') {
+        const authenticated = await verifyAdminBearer(request, env);
+        return jsonResponse({
+          configured: Boolean(adminPin),
+          needsSetup: false,
+          authenticated,
+          mode: 'cloudflare-worker',
+        }, 200, request, env, true);
+      }
+
+      if (request.method === 'POST' && url.pathname === '/admin/login') {
+        if (!adminPin) {
+          return jsonResponse({ error: 'ADMIN_PIN secret is not configured on this Cloudflare Worker.' }, 503, request, env, true);
+        }
+        const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+        const now = Date.now();
+        const attempt = adminLoginAttempts.get(ip);
+        if (attempt && attempt.lockedUntil > now) {
+          const waitSec = Math.ceil((attempt.lockedUntil - now) / 1000);
+          return jsonResponse({ error: \`Too many failed PIN attempts. Wait \${waitSec}s.\` }, 429, request, env, true);
+        }
+        let body;
+        try {
+          body = await request.json();
+        } catch {
+          return jsonResponse({ error: 'Invalid JSON body.' }, 400, request, env, true);
+        }
+        const submitted = typeof body?.pin === 'string' ? body.pin.trim() : '';
+        const a = await sha256Bytes(submitted);
+        const b = await sha256Bytes(adminPin);
+        if (!submitted || submitted.length > 64 || !timingSafeEqualBytes(a, b)) {
+          const nextCount = (attempt?.count || 0) + 1;
+          adminLoginAttempts.set(ip, {
+            count: nextCount,
+            lockedUntil: nextCount >= 5 ? now + 15 * 60 * 1000 : 0,
+          });
+          return jsonResponse({ error: 'Invalid admin PIN.' }, 401, request, env, true);
+        }
+        adminLoginAttempts.delete(ip);
+        const session = await signAdminBearer(env);
+        return jsonResponse({ ok: true, token: session.token, expiresAt: session.expiresAt }, 200, request, env, true);
+      }
+
+      // All remaining /admin/* routes require a verified Bearer token
+      const authorized = await verifyAdminBearer(request, env);
+      if (!authorized) {
+        return jsonResponse({ error: 'Admin authentication required.' }, 401, request, env, true);
+      }
+
+      if (!configured) {
+        return jsonResponse({ error: 'Worker missing GITHUB_TOKEN or GITHUB_REPO.' }, 500, request, env, true);
+      }
+
+      if (request.method === 'GET' && url.pathname === '/admin/dashboard') {
+        const live = await loadLiveRegistry(env, true);
+        const manifest = buildMergedManifest(live.data);
+        let recentRuns = [];
+        try {
+          const runsRes = await ghFetch(env, '/actions/runs?per_page=10');
+          if (runsRes.ok) {
+            const runsJson = await runsRes.json();
+            recentRuns = (runsJson.workflow_runs || []).map((r) => ({
+              id: r.id,
+              name: r.display_title || r.name || 'Workflow',
+              status: r.status || 'unknown',
+              conclusion: r.conclusion || null,
+              createdAt: r.created_at || '',
+              htmlUrl: r.html_url || '',
+            }));
+          }
+        } catch {
+          // Ignore run listing error
+        }
+        return jsonResponse({
+          mode: 'cloudflare-worker',
+          repo: env.GITHUB_REPO,
+          release: live.data.release,
+          customExtensions: live.data.customExtensions,
+          siteConfig: live.data.siteConfig,
+          counts: {
+            modules: manifest.modules.length,
+            extensions: manifest.extensions.length,
+            customExtensions: live.data.customExtensions.length,
+          },
+          recentRuns,
+        }, 200, request, env, true);
+      }
+
+      if (request.method === 'PUT' && url.pathname === '/admin/release') {
+        let body;
+        try {
+          body = await request.json();
+        } catch {
+          return jsonResponse({ error: 'Invalid JSON body.' }, 400, request, env, true);
+        }
+        const latestVersion = typeof body?.latestVersion === 'string' ? body.latestVersion.trim() : '';
+        if (!/^\\d+\\.\\d+\\.\\d+(?:-[a-z0-9.]+)?$/i.test(latestVersion)) {
+          return jsonResponse({ error: 'Version must follow semver format (e.g. 2.2.0).' }, 400, request, env, true);
+        }
+        const releaseName = typeof body?.releaseName === 'string' ? body.releaseName.trim().slice(0, 64) : '';
+        if (!releaseName) {
+          return jsonResponse({ error: 'Release name is required.' }, 400, request, env, true);
+        }
+        const highlights = Array.isArray(body?.highlights)
+          ? body.highlights.map((h) => (typeof h === 'string' ? h.trim().slice(0, 180) : '')).filter(Boolean).slice(0, 8)
+          : [];
+        if (highlights.length === 0) {
+          return jsonResponse({ error: 'Add at least one highlight.' }, 400, request, env, true);
+        }
+        const current = await loadLiveRegistry(env, true);
+        const nextRelease = {
+          baseVersion: typeof body?.baseVersion === 'string' && /^\\d+\\.\\d+\\.\\d+$/.test(body.baseVersion.trim()) ? body.baseVersion.trim() : '2.0.0',
+          latestVersion,
+          releaseName,
+          sizeKb: Number(Math.min(5000, Math.max(1, Number(body?.sizeKb) || 18.4)).toFixed(1)),
+          publishedAt: new Date().toISOString().slice(0, 10),
+          highlights,
+        };
+        try {
+          const saved = await saveLiveRegistry(
+            env,
+            { ...current.data, release: nextRelease },
+            \`Publish browser update v\${latestVersion} via Modula Admin\`
+          );
+          return jsonResponse({ ok: true, release: saved.release }, 200, request, env, true);
+        } catch (err) {
+          return jsonResponse({ error: err instanceof Error ? err.message : 'GitHub commit failed.' }, 502, request, env, true);
+        }
+      }
+
+      if (request.method === 'POST' && url.pathname === '/admin/extensions') {
+        let body;
+        try {
+          body = await request.json();
+        } catch {
+          return jsonResponse({ error: 'Invalid JSON body.' }, 400, request, env, true);
+        }
+        const chromeId = body?.chromeStoreInput ? parseChromeStoreId(body.chromeStoreInput) : null;
+        const name = typeof body?.name === 'string' ? body.name.trim().slice(0, 64) : '';
+        const description = typeof body?.description === 'string' ? body.description.trim().slice(0, 220) : '';
+        const script = typeof body?.script === 'string' ? body.script.trim().slice(0, 12000) : '';
+        if (!name || !description || !script) {
+          return jsonResponse({ error: 'Name, description, and runtime script are required.' }, 400, request, env, true);
+        }
+        const slug = chromeId
+          ? \`cws-\${chromeId}\`
+          : \`ext-\${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32)}\`;
+        const id = SAFE_ID_RE.test(slug) ? slug : \`ext-\${randomBuildId().slice(0, 8)}\`;
+        const version = typeof body?.version === 'string' && /^[0-9][0-9a-zA-Z._-]{0,19}$/.test(body.version.trim()) ? body.version.trim() : '1.0.0';
+        const extObj = {
+          id,
+          name,
+          category: ALLOWED_EXT_CATEGORIES.has(body?.category) ? body.category : 'utility',
+          author: typeof body?.author === 'string' && body.author.trim() ? body.author.trim().slice(0, 48) : (chromeId ? 'Chrome Web Store' : 'Modula Admin'),
+          rating: '4.9',
+          description,
+          version,
+          latestVersion: version,
+          sizeKb: Number(Math.max(0.8, (name.length + description.length + script.length) / 1024 + 1.4).toFixed(1)),
+          builtIn: false,
+          source: chromeId ? 'chrome-web-store' : 'admin',
+          chromeStoreId: chromeId || undefined,
+          storeUrl: chromeId ? \`https://chromewebstore.google.com/detail/\${chromeId}\` : undefined,
+          script,
+        };
+        const current = await loadLiveRegistry(env, true);
+        const nextExts = [extObj, ...(current.data.customExtensions || []).filter((x) => x.id !== extObj.id)];
+        try {
+          const saved = await saveLiveRegistry(
+            env,
+            { ...current.data, customExtensions: nextExts },
+            \`Publish extension "\${name}" via Modula Admin\`
+          );
+          return jsonResponse({ ok: true, extension: extObj, customExtensions: saved.customExtensions }, 200, request, env, true);
+        } catch (err) {
+          return jsonResponse({ error: err instanceof Error ? err.message : 'GitHub commit failed.' }, 502, request, env, true);
+        }
+      }
+
+      const delExtMatch = url.pathname.match(/^\\/admin\\/extensions\\/([a-z0-9-]+)$/);
+      if (request.method === 'DELETE' && delExtMatch) {
+        const targetId = delExtMatch[1];
+        const current = await loadLiveRegistry(env, true);
+        const nextExts = (current.data.customExtensions || []).filter((x) => x.id !== targetId);
+        try {
+          const saved = await saveLiveRegistry(
+            env,
+            { ...current.data, customExtensions: nextExts },
+            \`Remove extension "\${targetId}" via Modula Admin\`
+          );
+          return jsonResponse({ ok: true, customExtensions: saved.customExtensions }, 200, request, env, true);
+        } catch (err) {
+          return jsonResponse({ error: err instanceof Error ? err.message : 'GitHub commit failed.' }, 502, request, env, true);
+        }
+      }
+
+      if (request.method === 'PUT' && url.pathname === '/admin/site-config') {
+        let body;
+        try {
+          body = await request.json();
+        } catch {
+          return jsonResponse({ error: 'Invalid JSON body.' }, 400, request, env, true);
+        }
+        const bar = body?.announcementBar && typeof body.announcementBar === 'object' ? body.announcementBar : {};
+        const pop = body?.popup && typeof body.popup === 'object' ? body.popup : {};
+        const rawSpaces = Array.isArray(body?.adSpaces) ? body.adSpaces : DEFAULT_SITE_CONFIG.adSpaces;
+        const nextSiteConfig = {
+          maintenanceMode: Boolean(body?.maintenanceMode),
+          builderPaused: Boolean(body?.builderPaused),
+          announcementBar: {
+            enabled: Boolean(bar.enabled),
+            label: typeof bar.label === 'string' ? bar.label.trim().slice(0, 28) : 'Update',
+            message: typeof bar.message === 'string' ? bar.message.trim().slice(0, 180) : '',
+            ctaText: typeof bar.ctaText === 'string' ? bar.ctaText.trim().slice(0, 28) : '',
+            ctaUrl: sanitizeSafeUrl(bar.ctaUrl),
+          },
+          adSpaces: rawSpaces.slice(0, 6).map((s, idx) => ({
+            id: typeof s?.id === 'string' && SAFE_ID_RE.test(s.id) ? s.id : \`space-\${idx + 1}\`,
+            placement: ALLOWED_PLACEMENTS.has(s?.placement) ? s.placement : 'header-strip',
+            enabled: Boolean(s?.enabled),
+            label: typeof s?.label === 'string' ? s.label.trim().slice(0, 28) || 'Sponsored' : 'Sponsored',
+            title: typeof s?.title === 'string' ? s.title.trim().slice(0, 80) : '',
+            description: typeof s?.description === 'string' ? s.description.trim().slice(0, 220) : '',
+            ctaText: typeof s?.ctaText === 'string' ? s.ctaText.trim().slice(0, 32) : '',
+            ctaUrl: sanitizeSafeUrl(s?.ctaUrl),
+          })),
+          popup: {
+            enabled: Boolean(pop.enabled),
+            delaySeconds: Math.min(300, Math.max(10, Math.round(Number(pop.delaySeconds) || 18))),
+            label: typeof pop.label === 'string' ? pop.label.trim().slice(0, 32) : 'Announcement',
+            title: typeof pop.title === 'string' ? pop.title.trim().slice(0, 80) : '',
+            message: typeof pop.message === 'string' ? pop.message.trim().slice(0, 260) : '',
+            ctaText: typeof pop.ctaText === 'string' ? pop.ctaText.trim().slice(0, 32) : '',
+            ctaUrl: sanitizeSafeUrl(pop.ctaUrl),
+            dismissText: typeof pop.dismissText === 'string' && pop.dismissText.trim() ? pop.dismissText.trim().slice(0, 28) : 'Close',
+          },
+        };
+        const current = await loadLiveRegistry(env, true);
+        try {
+          const saved = await saveLiveRegistry(
+            env,
+            { ...current.data, siteConfig: nextSiteConfig },
+            'Update GitHub bar, ad spaces & popup via Modula Admin'
+          );
+          return jsonResponse({ ok: true, siteConfig: saved.siteConfig }, 200, request, env, true);
+        } catch (err) {
+          return jsonResponse({ error: err instanceof Error ? err.message : 'GitHub commit failed.' }, 502, request, env, true);
+        }
+      }
+
+      if (request.method === 'POST' && url.pathname === '/admin/deploy-site') {
+        const branch = (env.GITHUB_BRANCH || 'main').trim();
+        const dispatchRes = await ghFetch(env, '/actions/workflows/deploy-pages.yml/dispatches', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ref: branch }),
+        });
+        if (!dispatchRes.ok) {
+          const errText = await dispatchRes.text();
+          return jsonResponse({ error: \`GitHub Pages trigger failed (\${dispatchRes.status}): \${errText.slice(0, 180)}\` }, 502, request, env, true);
+        }
+        return jsonResponse({ ok: true, message: 'Triggered live GitHub Pages rebuild workflow.' }, 202, request, env, true);
+      }
+
+      return jsonResponse({ error: 'Unknown admin endpoint.' }, 404, request, env, true);
     }
 
     if (!configured) {
@@ -275,6 +904,15 @@ export default {
     }
 
     if (request.method === 'POST' && url.pathname === '/build') {
+      const live = await loadLiveRegistry(env);
+      if (live.data.siteConfig?.builderPaused) {
+        return jsonResponse(
+          { error: 'Cloud APK compilation is temporarily paused by the site administrator.' },
+          503,
+          request,
+          env
+        );
+      }
       const text = await request.text();
       if (text.length > 32768) {
         return jsonResponse({ error: 'Config payload too large.' }, 413, request, env);
@@ -982,6 +1620,7 @@ class MainActivity : AppCompatActivity() {
     private var moduleFilter = "all"
     private var storeSearchQuery = ""
     private var storeCategoryFilter = "all"
+    private var storeSourceFilter = "all"
 
     // On-device storage caches (ONLY installed modules & extensions live on disk!)
     private var cachedInstalledModules: JSONArray? = null
@@ -1004,6 +1643,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var backBtn: TextView
     private var forwardBtn: TextView? = null
     private lateinit var reloadBtn: TextView
+    private var bookmarkToggleBtn: TextView? = null
     private var readerBtn: TextView? = null
     private var findBtn: TextView? = null
     private var tabCountBtn: TextView? = null
@@ -1029,7 +1669,7 @@ class MainActivity : AppCompatActivity() {
         get() = if (::prefs.isInitialized) prefs.getString("browser_ui_version", "2.0.0") ?: "2.0.0" else "2.0.0"
 
     private val isAuroraUi: Boolean
-        get() = browserUiVersion == "2.1.0"
+        get() = browserUiVersion != "2.0.0"
 
     private val logoPngBase64: String by lazy {
         try {
@@ -1210,7 +1850,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshSettingsBadge() {
         val hasBrowserUpdate = !isAuroraUi && availableBrowserRelease != null
-        settingsBtn?.text = if (hasBrowserUpdate) "⚙•" else "⚙"
+        settingsBtn?.text = if (hasBrowserUpdate) "Menu*" else "Menu"
     }
 
     private fun fetchBrowserUpdateCheck(onDone: (() -> Unit)? = null) {
@@ -1301,12 +1941,17 @@ class MainActivity : AppCompatActivity() {
                 if (id == "speed-dial") {
                     currentTab()?.let { if (it.url == START_URL) loadStartPage(it) }
                 }
+                currentTab()?.let { tab ->
+                    if (tab.url != START_URL) {
+                        injectAllRuntimeHooks(tab.webView, tab)
+                    }
+                }
                 if (!silent) {
                     val kb = pkg.optDouble("sizeKb", 2.4)
                     val verb = if (isUpdate) "Updated " else "Downloaded & installed "
                     Toast.makeText(this, verb + name + " (" + kb + " KB)", Toast.LENGTH_SHORT).show()
                     if (!isUpdate && structuralModules.contains(id) && reopenTab != null) {
-                        prefs.edit().putString("reopen_settings_tab", reopenTab).apply()
+                        prefs.edit().putString("reopen_settings_tab", reopenTab).commit()
                         recreate()
                     } else {
                         renderSettingsUi()
@@ -1344,9 +1989,56 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (!replaced) next.put(pkg)
                 saveExtensions(next)
+                currentTab()?.let { tab ->
+                    if (tab.url != START_URL) injectAllRuntimeHooks(tab.webView, tab)
+                }
                 val kb = pkg.optDouble("sizeKb", 2.2)
                 val verb = if (isUpdate) "Updated " else "Fetched & installed "
                 Toast.makeText(this, verb + name + " (" + kb + " KB)", Toast.LENGTH_SHORT).show()
+                renderSettingsUi()
+            }
+        }.start()
+    }
+
+    private fun fetchAndInstallChromeExtension(rawInput: String) {
+        val m = Regex("([a-p]{32})").find(rawInput.trim().lowercase())
+        val chromeId = m?.groupValues?.get(1)
+        if (chromeId == null) {
+            Toast.makeText(this, "Paste a Chrome Web Store URL or 32-char extension ID", Toast.LENGTH_SHORT).show()
+            return
+        }
+        busyPackageId = "chrome:" + chromeId
+        renderSettingsUi()
+        Thread {
+            val pkg = httpGetJson("/registry/chrome-ext/" + chromeId)
+            runOnUiThread {
+                busyPackageId = null
+                if (pkg == null) {
+                    Toast.makeText(this, "Could not fetch Chrome Web Store extension", Toast.LENGTH_SHORT).show()
+                    renderSettingsUi()
+                    return@runOnUiThread
+                }
+                pkg.put("installed", true)
+                pkg.put("enabled", true)
+                val id = pkg.optString("id", "cws-" + chromeId)
+                val list = loadExtensions()
+                val next = JSONArray()
+                var replaced = false
+                for (i in 0 until list.length()) {
+                    val o = list.optJSONObject(i) ?: continue
+                    if (o.optString("id") == id) {
+                        next.put(pkg)
+                        replaced = true
+                    } else {
+                        next.put(o)
+                    }
+                }
+                if (!replaced) next.put(pkg)
+                saveExtensions(next)
+                currentTab()?.let { tab ->
+                    if (tab.url != START_URL) injectAllRuntimeHooks(tab.webView, tab)
+                }
+                Toast.makeText(this, "Installed Chrome extension: " + pkg.optString("name", chromeId), Toast.LENGTH_SHORT).show()
                 renderSettingsUi()
             }
         }.start()
@@ -1412,7 +2104,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val isDarkTheme: Boolean
-        get() = effectiveTheme != "light"
+        get() = effectiveTheme != "light" && effectiveTheme != "sepia"
 
     private val accentColor: Int by lazy {
         val hex = if (BuildConfig.MODULE_THEME_ENGINE) BuildConfig.ACCENT_HEX else "#2563EB"
@@ -1422,23 +2114,36 @@ class MainActivity : AppCompatActivity() {
     private val chromeBgColor: Int by lazy {
         when (effectiveTheme) {
             "amoled" -> Color.parseColor("#000000")
+            "midnight" -> Color.parseColor("#091124")
             "graphite" -> Color.parseColor("#0F172A")
+            "sepia" -> Color.parseColor("#F7F1E3")
             else -> Color.parseColor("#FFFFFF")
         }
     }
 
     private val chromeTextColor: Int by lazy {
-        if (isDarkTheme) Color.parseColor("#F8FAFC") else Color.parseColor("#0F172A")
+        when {
+            isDarkTheme -> Color.parseColor("#F8FAFC")
+            effectiveTheme == "sepia" -> Color.parseColor("#2D2418")
+            else -> Color.parseColor("#0F172A")
+        }
     }
 
     private val chromeMutedColor: Int by lazy {
-        if (isDarkTheme) Color.parseColor("#94A3B8") else Color.parseColor("#64748B")
+        when {
+            effectiveTheme == "midnight" -> Color.parseColor("#8BA3C7")
+            isDarkTheme -> Color.parseColor("#94A3B8")
+            effectiveTheme == "sepia" -> Color.parseColor("#78654C")
+            else -> Color.parseColor("#64748B")
+        }
     }
 
     private val chromeBorderColor: Int by lazy {
         when (effectiveTheme) {
             "amoled" -> Color.parseColor("#1F2937")
+            "midnight" -> Color.parseColor("#1B2D52")
             "graphite" -> Color.parseColor("#1E293B")
+            "sepia" -> Color.parseColor("#DDD0B8")
             else -> Color.parseColor("#E4E7EC")
         }
     }
@@ -1446,7 +2151,9 @@ class MainActivity : AppCompatActivity() {
     private val inputBgColor: Int by lazy {
         when (effectiveTheme) {
             "amoled" -> Color.parseColor("#111111")
+            "midnight" -> Color.parseColor("#12203E")
             "graphite" -> Color.parseColor("#1E293B")
+            "sepia" -> Color.parseColor("#EDE3CE")
             else -> Color.parseColor("#F1F5F9")
         }
     }
@@ -1454,7 +2161,9 @@ class MainActivity : AppCompatActivity() {
     private val inputBorderColor: Int by lazy {
         when (effectiveTheme) {
             "amoled" -> Color.parseColor("#262626")
+            "midnight" -> Color.parseColor("#243B67")
             "graphite" -> Color.parseColor("#334155")
+            "sepia" -> Color.parseColor("#D6C7A9")
             else -> Color.parseColor("#E2E8F0")
         }
     }
@@ -1464,7 +2173,9 @@ class MainActivity : AppCompatActivity() {
             val pageDark = forceDarkEnabled || isDarkTheme
             return when {
                 effectiveTheme == "amoled" && pageDark -> "#000000"
+                effectiveTheme == "midnight" && pageDark -> "#070E1F"
                 pageDark -> "#0B1120"
+                effectiveTheme == "sepia" -> "#F7F1E3"
                 else -> "#FFFFFF"
             }
         }
@@ -1498,12 +2209,54 @@ class MainActivity : AppCompatActivity() {
     private val blockedHosts = setOf(
         "doubleclick.net", "googlesyndication.com", "google-analytics.com",
         "googletagmanager.com", "googleadservices.com", "adservice.google.com",
-        "facebook.net", "connect.facebook.net", "adnxs.com", "taboola.com",
-        "outbrain.com", "scorecardresearch.com", "hotjar.com", "mixpanel.com",
-        "amazon-adsystem.com", "criteo.com", "pubmatic.com", "rubiconproject.com",
-        "openx.net", "casalemedia.com", "adsrvr.org", "quantserve.com",
-        "segment.io", "amplitude.com", "fullstory.com", "clarity.ms",
-        "sentry.io", "newrelic.com", "tiktokw.us", "analytics.tiktok.com"
+        "pagead2.googlesyndication.com", "tpc.googlesyndication.com", "fundingchoicesmessages.google.com",
+        "facebook.net", "connect.facebook.net", "pixel.facebook.com",
+        "adnxs.com", "taboola.com", "outbrain.com", "scorecardresearch.com",
+        "hotjar.com", "mixpanel.com", "amazon-adsystem.com", "criteo.com",
+        "criteo.net", "pubmatic.com", "rubiconproject.com", "openx.net",
+        "casalemedia.com", "adsrvr.org", "quantserve.com", "segment.io",
+        "segment.com", "amplitude.com", "fullstory.com", "clarity.ms",
+        "sentry.io", "newrelic.com", "js-agent.newrelic.com", "tiktokw.us",
+        "analytics.tiktok.com", "ads.tiktok.com", "mediavine.com", "scripts.mediavine.com",
+        "adthrive.com", "ads.adthrive.com", "raptive.com", "ezoic.net",
+        "ezojs.com", "mgid.com", "servicer.mgid.com", "propellerads.com",
+        "popads.net", "popcash.net", "exoclick.com", "adsterra.com",
+        "moatads.com", "doubleverify.com", "adsafeprotected.com", "bidswitch.net",
+        "sharethrough.com", "indexww.com", "sovrn.com", "lijit.com",
+        "teads.tv", "triplelift.com", "3lift.com", "gumgum.com",
+        "media.net", "carbonads.com", "adroll.com", "rtbhouse.com",
+        "smartadserver.com", "yieldmo.com", "kargo.com", "zemanta.com",
+        "revcontent.com", "nativo.com", "undertone.com", "sonobi.com",
+        "spotxchange.com", "springserve.com", "connatix.com", "primis.tech",
+        "adform.net", "adcolony.com", "applovin.com", "unityads.unity3d.com",
+        "vungle.com", "inmobi.com", "mopub.com", "flurry.com",
+        "branch.io", "app.link", "appsflyer.com", "adjust.com",
+        "braze.com", "onesignal.com", "chartbeat.com", "chartbeat.net",
+        "permutive.com", "crwdcntrl.net", "bluekai.com", "krxd.net",
+        "demdex.net", "omtrdc.net", "2o7.net", "everesttech.net",
+        "tapad.com", "rlcdn.com", "liveramp.com", "ads.yahoo.com",
+        "advertising.com", "oath.com", "sc-static.net", "tr.snapchat.com",
+        "ct.pinterest.com", "ads-twitter.com", "static.ads-twitter.com", "alb.reddit.com",
+        "px.ads.linkedin.com", "bat.bing.com", "heapanalytics.com", "kissmetrics.com",
+        "pendo.io", "mouseflow.com", "crazyegg.com", "luckyorange.com",
+        "datadoghq-browser-agent.com", "browser-intake-datadoghq.com"
+    )
+
+    private val cmpBlockedHosts = setOf(
+        "cookielaw.org", "cdn.cookielaw.org", "onetrust.com", "optanon.blob.core.windows.net",
+        "cookiebot.com", "consent.cookiebot.com", "consentcdn.cookiebot.com",
+        "quantcast.com", "quantcast.mgr.consensu.org", "privacy-mgmt.com",
+        "fundingchoicesmessages.google.com", "trustarc.com", "consent.trustarc.com",
+        "didomi.io", "sdk.privacy-center.org", "usercentrics.eu", "app.usercentrics.eu",
+        "cookieyes.com", "cdn-cookieyes.com", "osano.com", "cmp.osano.com",
+        "consentmanager.net", "delivery.consentmanager.net", "termly.io",
+        "iubenda.com", "cdn.iubenda.com", "civiccomputing.com", "evidon.com",
+        "ketchcdn.com", "transcend.io", "sourcepoint.com"
+    )
+
+    private val adUrlPathHints = listOf(
+        "/pagead/", "/ads/js", "/adserver", "/gtag/js", "/gtm.js",
+        "/fbevents.js", "/prebid", "popunder", "banner_ad", "/ad_status.js"
     )
 
     private val heavyWidgetHosts = setOf(
@@ -1515,7 +2268,8 @@ class MainActivity : AppCompatActivity() {
 
     private val cryptoMinerHosts = setOf(
         "coinhive.com", "coin-hive.com", "authedmine.com", "cryptoloot.pro",
-        "jsecoin.com", "webminepool.com", "minero.cc", "deepminer.com"
+        "jsecoin.com", "webminepool.com", "minero.cc", "deepminer.com",
+        "moneroocean.stream", "minexmr.com"
     )
 
     private fun dp(v: Float): Int =
@@ -1750,7 +2504,8 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        backBtn = makeIconBtn("←", chromeTextColor, 17f) {
+        backBtn = makeIconBtn("<", chromeTextColor, 16f) {
+            closeAllOverlays()
             currentTab()?.let { tab ->
                 if (tab.webView.canGoBack()) {
                     tab.webView.goBack()
@@ -1768,7 +2523,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = roundedBox(inputBgColor, if (isAuroraUi) accentColor else inputBorderColor, capsuleRadius, if (isAuroraUi) 1.2f else 1f)
-            setPadding(dp(12f), dp(2f), dp(10f), dp(2f))
+            setPadding(dp(10f), dp(2f), dp(8f), dp(2f))
             layoutParams = LinearLayout.LayoutParams(0, capsuleHeight, 1f).apply {
                 marginStart = dp(4f)
                 marginEnd = dp(4f)
@@ -1777,16 +2532,20 @@ class MainActivity : AppCompatActivity() {
 
         shieldText = TextView(this).apply {
             visibility = if (adShieldEnabled) View.VISIBLE else View.GONE
-            text = "🛡"
+            text = "SHIELD"
             setTextColor(Color.parseColor("#16A34A"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = Typeface.MONOSPACE
-            setPadding(0, 0, dp(6f), 0)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            background = roundedBox(Color.parseColor("#1A16A34A"), Color.parseColor("#4416A34A"), 6f, 1f)
+            setPadding(dp(5f), dp(2f), dp(5f), dp(2f))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(6f)
+            }
             setOnClickListener {
                 val count = currentTab()?.blockedCount?.get() ?: 0
                 Toast.makeText(
                     this@MainActivity,
-                    "Ad Shield active · " + count + " trackers blocked on this tab",
+                    "Ad & Cookie Shield active - " + count + " trackers/banners blocked on this tab",
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -1815,7 +2574,9 @@ class MainActivity : AppCompatActivity() {
             }
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE || actionId == EditorInfo.IME_ACTION_SEARCH) {
-                    navigateCurrent(text.toString())
+                    val queryText = text.toString()
+                    closeAllOverlays()
+                    navigateCurrent(queryText)
                     hideKeyboard()
                     clearFocus()
                     true
@@ -1825,12 +2586,14 @@ class MainActivity : AppCompatActivity() {
         capsule.addView(urlInput)
 
         reloadBtn = TextView(this).apply {
-            text = "↻"
+            text = "R"
             setTextColor(chromeMutedColor)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             gravity = Gravity.CENTER
-            setPadding(dp(6f), dp(4f), dp(2f), dp(4f))
+            setPadding(dp(6f), dp(4f), dp(4f), dp(4f))
             setOnClickListener {
+                closeAllOverlays()
                 currentTab()?.let { tab ->
                     if (tab.url == START_URL) loadStartPage(tab) else tab.webView.reload()
                 }
@@ -1841,14 +2604,20 @@ class MainActivity : AppCompatActivity() {
 
         // Reader Mode Button
         if (isModuleInstalled("reader-mode", BuildConfig.MODULE_READER_MODE)) {
-            val btn = makeIconBtn("▤", chromeTextColor, 15f) { toggleReaderMode() }
+            val btn = makeIconBtn("Rd", chromeTextColor, 12f) {
+                closeAllOverlays()
+                toggleReaderMode()
+            }
             readerBtn = btn
             row.addView(btn)
         }
 
         // Quick Find Button
         if (isModuleInstalled("quick-find", BuildConfig.MODULE_QUICK_FIND)) {
-            val btn = makeIconBtn("⌕", chromeTextColor, 17f) { toggleFindBar() }
+            val btn = makeIconBtn("Find", chromeTextColor, 11f) {
+                closeAllOverlays()
+                toggleFindBar()
+            }
             findBtn = btn
             row.addView(btn)
         }
@@ -1874,12 +2643,13 @@ class MainActivity : AppCompatActivity() {
 
         // One-Tap Session Burn Button
         if (isModuleInstalled("privacy-vault", BuildConfig.MODULE_PRIVACY_VAULT)) {
-            val burnBtn = makeIconBtn("🔥", Color.parseColor("#DC2626"), 15f) { burnSession() }
+            val burnBtn = makeIconBtn("Burn", Color.parseColor("#DC2626"), 11f) { burnSession() }
             row.addView(burnBtn)
         }
 
         // Built-in Browser Settings, Modules & Extension Store Button
-        val gearBtn = makeIconBtn("⚙", chromeTextColor, 16f) { toggleSettings() }
+        val gearBtn = makeIconBtn("Menu", chromeTextColor, 12f) { toggleSettings() }
+        gearBtn.setTypeface(null, Typeface.BOLD)
         settingsBtn = gearBtn
         row.addView(gearBtn)
 
@@ -1891,9 +2661,10 @@ class MainActivity : AppCompatActivity() {
         val showTranslate = isModuleInstalled("page-translator", BuildConfig.MODULE_TRANSLATOR)
         val showPrint = isModuleInstalled("print-pdf-export", false)
         val showHomePill = isModuleInstalled("quick-home-pill", false)
+        val showBookmarks = isModuleInstalled("speed-dial", BuildConfig.MODULE_SPEED_DIAL)
 
         // Secondary compact tool row
-        if (showDesktop || showDownload || showShare || showTranslate || showPrint || showHomePill) {
+        if (showDesktop || showDownload || showShare || showTranslate || showPrint || showHomePill || showBookmarks) {
             val sep = View(this).apply {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1f)).apply {
                     topMargin = dp(8f)
@@ -1909,13 +2680,28 @@ class MainActivity : AppCompatActivity() {
             }
 
             val homeLink = TextView(this).apply {
-                text = "⌂ Home"
+                text = "Home"
                 setTextColor(chromeMutedColor)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setPadding(dp(4f), dp(2f), dp(10f), dp(2f))
-                setOnClickListener { currentTab()?.let { loadStartPage(it) } }
+                setOnClickListener {
+                    closeAllOverlays()
+                    currentTab()?.let { loadStartPage(it) }
+                }
             }
             toolRow.addView(homeLink)
+
+            if (showBookmarks) {
+                val bmBtn = TextView(this).apply {
+                    text = "Save"
+                    setTextColor(chromeMutedColor)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setPadding(dp(4f), dp(2f), dp(10f), dp(2f))
+                    setOnClickListener { toggleBookmarkCurrentPage() }
+                }
+                bookmarkToggleBtn = bmBtn
+                toolRow.addView(bmBtn)
+            }
 
             if (showDesktop) {
                 val uaLabel = TextView(this).apply {
@@ -1931,7 +2717,7 @@ class MainActivity : AppCompatActivity() {
 
             if (showShare) {
                 val shareLink = TextView(this).apply {
-                    text = "↗ Share"
+                    text = "Share"
                     setTextColor(chromeMutedColor)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     setPadding(dp(4f), dp(2f), dp(10f), dp(2f))
@@ -1942,7 +2728,7 @@ class MainActivity : AppCompatActivity() {
 
             if (showTranslate) {
                 val translateLink = TextView(this).apply {
-                    text = "A文 Translate"
+                    text = "Translate"
                     setTextColor(chromeMutedColor)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     setPadding(dp(4f), dp(2f), dp(10f), dp(2f))
@@ -1969,7 +2755,7 @@ class MainActivity : AppCompatActivity() {
 
             if (showDownload) {
                 val dlLabel = TextView(this).apply {
-                    text = "↓ (0)"
+                    text = "DL (0)"
                     setTextColor(chromeMutedColor)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     typeface = Typeface.MONOSPACE
@@ -2032,8 +2818,8 @@ class MainActivity : AppCompatActivity() {
         findMatchLabel = matchLabel
         bar.addView(matchLabel)
 
-        bar.addView(makeIconBtn("↓", chromeTextColor, 14f) { currentTab()?.webView?.findNext(true) })
-        bar.addView(makeIconBtn("✕", chromeMutedColor, 14f) { toggleFindBar(forceClose = true) })
+        bar.addView(makeIconBtn("Next", chromeTextColor, 11f) { currentTab()?.webView?.findNext(true) })
+        bar.addView(makeIconBtn("Close", chromeMutedColor, 11f) { toggleFindBar(forceClose = true) })
         return bar
     }
 
@@ -2046,11 +2832,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         val backLink = TextView(this).apply {
-            text = "← Swipe Back"
+            text = "< Back"
             setTextColor(chromeMutedColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.MONOSPACE
             setOnClickListener {
+                closeAllOverlays()
                 currentTab()?.let { if (it.webView.canGoBack()) it.webView.goBack() else loadStartPage(it) }
             }
         }
@@ -2068,11 +2855,12 @@ class MainActivity : AppCompatActivity() {
         bar.addView(handleHolder)
 
         val fwd = TextView(this).apply {
-            text = "Forward →"
+            text = "Forward >"
             setTextColor(chromeMutedColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.MONOSPACE
             setOnClickListener {
+                closeAllOverlays()
                 currentTab()?.let { if (it.webView.canGoForward()) it.webView.goForward() }
             }
         }
@@ -2131,9 +2919,10 @@ class MainActivity : AppCompatActivity() {
         holder.addView(menuCard)
 
         val fabBtn = TextView(this).apply {
-            text = "✦"
+            text = "+"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(dp(46f), dp(46f))
             background = roundedBox(accentColor, Color.TRANSPARENT, 99f)
@@ -2190,7 +2979,7 @@ class MainActivity : AppCompatActivity() {
         }
         headerRow.addView(newTabBtn)
 
-        val closeTrayBtn = makeIconBtn("✕", chromeMutedColor, 16f) { toggleTabTray(forceClose = true) }
+        val closeTrayBtn = makeIconBtn("Close", chromeMutedColor, 12f) { toggleTabTray(forceClose = true) }
         headerRow.addView(closeTrayBtn)
         overlay.addView(headerRow)
         overlay.addView(hairline())
@@ -2234,7 +3023,7 @@ class MainActivity : AppCompatActivity() {
             setTypeface(null, Typeface.BOLD)
         }
         headerRow.addView(title)
-        headerRow.addView(makeIconBtn("✕", chromeMutedColor, 14f) { toggleDownloadsDrawer(forceClose = true) })
+        headerRow.addView(makeIconBtn("Close", chromeMutedColor, 12f) { toggleDownloadsDrawer(forceClose = true) })
         drawer.addView(headerRow)
 
         val dlList = LinearLayout(this).apply {
@@ -2362,24 +3151,40 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                val host = request?.url?.host?.lowercase() ?: return null
-                if (adShieldEnabled) {
-                    if (blockedHosts.any { host == it || host.endsWith("." + it) }) {
+                val uri = request?.url ?: return null
+                val host = uri.host?.lowercase() ?: return null
+                val fullUrlLower = uri.toString().lowercase()
+                val isMainFrame = request.isForMainFrame
+                if (!isMainFrame && adShieldEnabled) {
+                    val hostHit = blockedHosts.any { host == it || host.endsWith("." + it) }
+                    val pathHit = !hostHit && adUrlPathHints.any { fullUrlLower.contains(it) }
+                    if (hostHit || pathHit) {
                         tabProvider()?.let { tab ->
                             val count = tab.blockedCount.incrementAndGet()
                             if (tab == currentTab()) {
-                                runOnUiThread { shieldText.text = "🛡 " + count }
+                                runOnUiThread { shieldText.text = "SHIELD " + count }
                             }
                         }
                         return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                     }
                 }
-                if (scriptLiteEnabled) {
+                if (!isMainFrame && cookieZapEnabled) {
+                    if (cmpBlockedHosts.any { host == it || host.endsWith("." + it) }) {
+                        tabProvider()?.let { tab ->
+                            val count = tab.blockedCount.incrementAndGet()
+                            if (tab == currentTab()) {
+                                runOnUiThread { shieldText.text = "SHIELD " + count }
+                            }
+                        }
+                        return WebResourceResponse("application/javascript", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                    }
+                }
+                if (!isMainFrame && scriptLiteEnabled) {
                     if (heavyWidgetHosts.any { host == it || host.endsWith("." + it) }) {
                         return WebResourceResponse("application/javascript", "utf-8", ByteArrayInputStream(ByteArray(0)))
                     }
                 }
-                if (isModuleInstalled("crypto-miner-block", false)) {
+                if (!isMainFrame && isModuleInstalled("crypto-miner-block", false)) {
                     if (cryptoMinerHosts.any { host == it || host.endsWith("." + it) }) {
                         return WebResourceResponse("application/javascript", "utf-8", ByteArrayInputStream(ByteArray(0)))
                     }
@@ -2387,10 +3192,19 @@ class MainActivity : AppCompatActivity() {
                 return super.shouldInterceptRequest(view, request)
             }
 
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+                super.onPageCommitVisible(view, url)
+                val tab = tabProvider() ?: return
+                if (!url.isNullOrBlank() && !url.startsWith("about:blank") && !url.startsWith("data:") && url != START_URL && !url.startsWith("https://modula.local")) {
+                    tab.url = url
+                    injectAllRuntimeHooks(view, tab)
+                }
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 val tab = tabProvider() ?: return
-                if (!url.isNullOrBlank() && !url.startsWith("about:blank") && !url.startsWith("data:")) {
+                if (!url.isNullOrBlank() && !url.startsWith("about:blank") && !url.startsWith("data:") && !url.startsWith("https://modula.local")) {
                     tab.url = url
                     if (tab.title == "New Tab") {
                         tab.title = Uri.parse(url).host ?: url
@@ -2401,32 +3215,14 @@ class MainActivity : AppCompatActivity() {
                     refreshTabUi()
                 }
                 if (tab.url != START_URL) {
-                    if (isModuleInstalled("image-lazy", BuildConfig.MODULE_IMAGE_LAZY)) {
-                        view?.evaluateJavascript(
-                            "(function(){document.querySelectorAll('img:not([loading])').forEach(function(i){i.loading='lazy';});})();",
-                            null
-                        )
-                    }
-                    if (cookieZapEnabled) {
-                        view?.evaluateJavascript(
-                            "(function(){var s=document.createElement('style');s.textContent='[id*=cookie],[class*=cookie-banner],[class*=consent-banner],[id*=onetrust],.fc-consent-root,.qc-cmp2-container{display:none!important}html,body{overflow:auto!important}';document.head.appendChild(s);})();",
-                            null
-                        )
-                    }
-                    if (isModuleInstalled("custom-css-injector", BuildConfig.MODULE_CUSTOM_CSS) && customCssText.isNotBlank()) {
-                        val jsCss = JSONObject.quote(customCssText)
-                        view?.evaluateJavascript(
-                            "(function(){var s=document.createElement('style');s.textContent=" + jsCss + ";document.head.appendChild(s);})();",
-                            null
-                        )
-                    }
-                    runActiveModuleScripts(view)
-                    if (isModuleInstalled("extension-engine", BuildConfig.MODULE_EXTENSIONS)) {
-                        runActiveExtensions(view)
-                    }
-                    if (readerModeActive && isModuleInstalled("reader-mode", BuildConfig.MODULE_READER_MODE)) {
-                        applyReaderJs(view)
-                    }
+                    injectAllRuntimeHooks(view, tab)
+                    // Re-run hooks on dynamic SPAs & late-loading cookie/ad overlays
+                    view?.postDelayed({
+                        if (tab.url != START_URL) injectAllRuntimeHooks(view, tab)
+                    }, 800)
+                    view?.postDelayed({
+                        if (tab.url != START_URL) injectAllRuntimeHooks(view, tab)
+                    }, 2200)
                 }
             }
         }
@@ -2434,22 +3230,93 @@ class MainActivity : AppCompatActivity() {
         return webView
     }
 
+    private fun bookmarksFile(): File = File(filesDir, "modula_bookmarks.json")
+
     private fun loadSavedBookmarks(): JSONArray {
+        try {
+            val file = bookmarksFile()
+            if (file.exists()) {
+                val raw = file.readText(Charsets.UTF_8)
+                if (raw.isNotBlank()) return JSONArray(raw)
+            }
+        } catch (_: Exception) {
+        }
         val rawSaved = prefs.getString("bookmarks_json", null)
         if (rawSaved != null) {
             return try { JSONArray(rawSaved) } catch (_: Exception) { JSONArray() }
         }
         return try {
             val seed = String(Base64.decode(BuildConfig.SHORTCUTS_B64, Base64.DEFAULT), Charsets.UTF_8)
-            JSONArray(seed)
+            val parsed = JSONArray(seed)
+            saveBookmarks(parsed)
+            parsed
         } catch (_: Exception) {
             JSONArray()
         }
     }
 
     private fun saveBookmarks(arr: JSONArray) {
-        prefs.edit().putString("bookmarks_json", arr.toString()).apply()
-        currentTab()?.let { if (it.url == START_URL) loadStartPage(it) }
+        val json = arr.toString()
+        try {
+            bookmarksFile().writeText(json, Charsets.UTF_8)
+        } catch (_: Exception) {
+        }
+        prefs.edit().putString("bookmarks_json", json).commit()
+        currentTab()?.let { tab ->
+            updateBookmarkIndicator(tab)
+            if (tab.url == START_URL) loadStartPage(tab)
+        }
+    }
+
+    private fun isUrlBookmarked(url: String): Boolean {
+        if (url.isBlank() || url == START_URL) return false
+        val arr = loadSavedBookmarks()
+        for (i in 0 until arr.length()) {
+            if (arr.optJSONObject(i)?.optString("url") == url) return true
+        }
+        return false
+    }
+
+    private fun updateBookmarkIndicator(tab: BrowserTab) {
+        val saved = isUrlBookmarked(tab.url)
+        bookmarkToggleBtn?.text = if (saved) "Saved" else "Save"
+        bookmarkToggleBtn?.setTextColor(if (saved) accentColor else chromeMutedColor)
+    }
+
+    private fun toggleBookmarkCurrentPage() {
+        val tab = currentTab() ?: return
+        if (tab.url == START_URL || tab.url.isBlank()) {
+            activeSettingsTab = "bookmarks"
+            toggleSettings(forceOpen = true)
+            return
+        }
+        val arr = loadSavedBookmarks()
+        val next = JSONArray()
+        var removed = false
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            if (obj.optString("url") == tab.url) {
+                removed = true
+            } else {
+                next.put(obj)
+            }
+        }
+        if (removed) {
+            saveBookmarks(next)
+            Toast.makeText(this, "Removed bookmark", Toast.LENGTH_SHORT).show()
+        } else {
+            val host = Uri.parse(tab.url).host ?: "Site"
+            val title = if (tab.title.isNotBlank() && tab.title != "New Tab") tab.title else host
+            val obj = JSONObject()
+            obj.put("title", title.take(32))
+            obj.put("url", tab.url)
+            obj.put("accent", BuildConfig.ACCENT_HEX)
+            obj.put("letter", title.take(1).uppercase())
+            next.put(obj)
+            saveBookmarks(next)
+            Toast.makeText(this, "Bookmarked " + title, Toast.LENGTH_SHORT).show()
+        }
+        if (settingsVisible && activeSettingsTab == "bookmarks") renderSettingsUi()
     }
 
     private fun loadExtensions(): JSONArray {
@@ -2479,14 +3346,62 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun evaluateUserScriptDirect(view: WebView?, script: String) {
+        if (view == null || script.isBlank()) return
+        val nl = 10.toChar().toString()
+        val wrapped = "(function(){try{" + nl + script + nl + "}catch(e){}})();"
+        view.evaluateJavascript(wrapped, null)
+    }
+
+    private fun injectAllRuntimeHooks(view: WebView?, tab: BrowserTab) {
+        if (view == null || tab.url == START_URL) return
+        if (isModuleInstalled("image-lazy", BuildConfig.MODULE_IMAGE_LAZY)) {
+            evaluateUserScriptDirect(
+                view,
+                "document.querySelectorAll('img:not([loading])').forEach(function(i){i.loading='lazy';});"
+            )
+        }
+        if (adShieldEnabled) {
+            evaluateUserScriptDirect(
+                view,
+                "if(!document.getElementById('modula-ad-shield-core')){var s=document.createElement('style');s.id='modula-ad-shield-core';s.textContent='ins.adsbygoogle,.adsbygoogle,[id^=\"google_ads_iframe\"],[id^=\"div-gpt-ad\"],[data-ad-slot],[data-ad-unit],[data-google-query-id],iframe[src*=\"doubleclick\"],iframe[src*=\"googlesyndication\"],iframe[src*=\"taboola\"],iframe[src*=\"outbrain\"],.ad-banner,.ad-slot,.ad-container,.adsbox,.sponsored-ad,.taboola-widget,.OUTBRAIN,[aria-label=\"Advertisement\"],amp-ad{display:none!important;height:0!important;overflow:hidden!important}';(document.head||document.documentElement).appendChild(s);}"
+            )
+        }
+        if (cookieZapEnabled) {
+            evaluateUserScriptDirect(
+                view,
+                "if(!document.getElementById('modula-cookie-zap-core')){var s=document.createElement('style');s.id='modula-cookie-zap-core';s.textContent='#onetrust-consent-sdk,#onetrust-banner-sdk,.onetrust-pc-dark-filter,#CybotCookiebotDialog,#CybotCookiebotDialogBodyUnderlay,.qc-cmp2-container,.qc-cmp-cleanslate,#didomi-host,.didomi-popup-container,#usercentrics-root,.fc-consent-root,[id^=\"sp_message_container\"],.osano-cm-window,.cky-consent-container,.cc-window,.cc-banner,#cookie-law-info-bar,#cookie-notice,#cookiebanner,#cookie-banner,.cookie-banner,.cookie-consent,.cookie-modal,.consent-banner,.gdpr-banner,[aria-label*=\"cookie\" i][role=\"dialog\"],[aria-label*=\"consent\" i][role=\"dialog\"]{display:none!important;visibility:hidden!important;opacity:0!important;pointer-events:none!important}';(document.head||document.documentElement).appendChild(s);}document.querySelectorAll('#onetrust-reject-all-handler,#CybotCookiebotDialogBodyButtonDecline,.didomi-continue-without-agreeing,.fc-cta-do-not-consent,button').forEach(function(b){if(b.dataset.modulaCz)return;var t=(b.innerText||b.textContent||'').trim().toLowerCase();if(b.id==='onetrust-reject-all-handler'||b.id==='CybotCookiebotDialogBodyButtonDecline'||t==='reject all'||t==='decline all'||t==='necessary only'||t==='essential only'||t==='refuse all'){b.dataset.modulaCz='1';try{b.click();}catch(e){}}});if(document.documentElement&&getComputedStyle(document.documentElement).overflow==='hidden')document.documentElement.style.setProperty('overflow','auto','important');if(document.body&&getComputedStyle(document.body).overflow==='hidden'){document.body.style.setProperty('overflow','auto','important');document.body.style.setProperty('position','static','important');}"
+            )
+        }
+        if (forceDarkEnabled) {
+            evaluateUserScriptDirect(
+                view,
+                "if(!document.getElementById('modula-force-dark-css')){var bg=getComputedStyle(document.body||document.documentElement).backgroundColor||'';var m=bg.match(/[0-9]+/g);var isLight=!m||(Number(m[0])+Number(m[1])+Number(m[2]))/3>170;if(isLight){var s=document.createElement('style');s.id='modula-force-dark-css';s.textContent='html{filter:invert(0.92) hue-rotate(180deg)!important;background:#111!important}img,video,picture,canvas,iframe{filter:invert(1) hue-rotate(180deg)!important}';(document.head||document.documentElement).appendChild(s);}}"
+            )
+        }
+        if (isModuleInstalled("custom-css-injector", BuildConfig.MODULE_CUSTOM_CSS) && customCssText.isNotBlank()) {
+            val jsCss = JSONObject.quote(customCssText)
+            evaluateUserScriptDirect(
+                view,
+                "if(!document.getElementById('modula-custom-css')){var s=document.createElement('style');s.id='modula-custom-css';s.textContent=" + jsCss + ";(document.head||document.documentElement).appendChild(s);}"
+            )
+        }
+        runActiveModuleScripts(view)
+        if (isModuleInstalled("extension-engine", BuildConfig.MODULE_EXTENSIONS)) {
+            runActiveExtensions(view)
+        }
+        if (readerModeActive && isModuleInstalled("reader-mode", BuildConfig.MODULE_READER_MODE)) {
+            applyReaderJs(view)
+        }
+    }
+
     private fun runActiveModuleScripts(view: WebView?) {
         val list = loadModules()
         for (i in 0 until list.length()) {
             val obj = list.optJSONObject(i) ?: continue
             val script = obj.optString("script", "")
             if (script.isNotBlank()) {
-                val quoted = JSONObject.quote(script)
-                view?.evaluateJavascript("(function(){try{new Function(" + quoted + ")();}catch(e){}})();", null)
+                evaluateUserScriptDirect(view, script)
             }
         }
     }
@@ -2498,8 +3413,7 @@ class MainActivity : AppCompatActivity() {
             if (obj.optBoolean("enabled", true)) {
                 val script = obj.optString("script", "")
                 if (script.isNotBlank()) {
-                    val quoted = JSONObject.quote(script)
-                    view?.evaluateJavascript("(function(){try{new Function(" + quoted + ")();}catch(e){}})();", null)
+                    evaluateUserScriptDirect(view, script)
                 }
             }
         }
@@ -2508,10 +3422,30 @@ class MainActivity : AppCompatActivity() {
     private fun buildStartPageHtml(): String {
         val pageDark = forceDarkEnabled || isDarkTheme
         val bg = pageBgHex
-        val fg = if (pageDark) "#F8FAFC" else "#0F172A"
-        val muted = if (pageDark) "#94A3B8" else "#64748B"
-        val cardBg = if (effectiveTheme == "amoled" && pageDark) "#0D0D10" else if (pageDark) "#111827" else "#F8FAFC"
-        val cardBorder = if (pageDark) "#1F2937" else "#E2E8F0"
+        val fg = when {
+            pageDark -> "#F8FAFC"
+            effectiveTheme == "sepia" -> "#2D2418"
+            else -> "#0F172A"
+        }
+        val muted = when {
+            effectiveTheme == "midnight" && pageDark -> "#8BA3C7"
+            pageDark -> "#94A3B8"
+            effectiveTheme == "sepia" -> "#78654C"
+            else -> "#64748B"
+        }
+        val cardBg = when {
+            effectiveTheme == "amoled" && pageDark -> "#0D0D10"
+            effectiveTheme == "midnight" && pageDark -> "#12203E"
+            pageDark -> "#111827"
+            effectiveTheme == "sepia" -> "#EDE3CE"
+            else -> "#F8FAFC"
+        }
+        val cardBorder = when {
+            effectiveTheme == "midnight" && pageDark -> "#243B67"
+            pageDark -> "#1F2937"
+            effectiveTheme == "sepia" -> "#D6C7A9"
+            else -> "#E2E8F0"
+        }
         val rad = when {
             isAuroraUi -> "18px"
             !BuildConfig.MODULE_THEME_ENGINE -> "10px"
@@ -2632,7 +3566,18 @@ class MainActivity : AppCompatActivity() {
             "</body></html>"
     }
 
+    private fun closeAllOverlays() {
+        if (settingsVisible) toggleSettings(forceClose = true)
+        if (tabTrayVisible) toggleTabTray(forceClose = true)
+        if (downloadsVisible) toggleDownloadsDrawer(forceClose = true)
+        if (fabMenuVisible) {
+            fabMenuVisible = false
+            fabMenuCard?.visibility = View.GONE
+        }
+    }
+
     private fun loadStartPage(tab: BrowserTab) {
+        closeAllOverlays()
         tab.url = START_URL
         tab.title = "New Tab"
         tab.blockedCount.set(0)
@@ -2644,6 +3589,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openNewTab(initialUrl: String) {
+        closeAllOverlays()
         if (!isModuleInstalled("multi-tab-strip", BuildConfig.MODULE_MULTI_TAB_STRIP) && tabs.isNotEmpty()) {
             val existing = tabs[0]
             if (initialUrl == START_URL) loadStartPage(existing) else navigateTab(existing, initialUrl)
@@ -2664,6 +3610,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun switchToTab(index: Int) {
         if (index !in tabs.indices) return
+        closeAllOverlays()
         activeTabIndex = index
         tabs.forEachIndexed { idx, tab ->
             if (idx == activeTabIndex) {
@@ -2700,11 +3647,13 @@ class MainActivity : AppCompatActivity() {
     private fun currentTab(): BrowserTab? = tabs.getOrNull(activeTabIndex)
 
     private fun navigateCurrent(raw: String) {
+        closeAllOverlays()
         val tab = currentTab() ?: return
         navigateTab(tab, raw)
     }
 
     private fun navigateTab(tab: BrowserTab, raw: String) {
+        closeAllOverlays()
         val trimmed = raw.trim()
         if (trimmed.isEmpty() || trimmed == START_URL) {
             loadStartPage(tab)
@@ -2732,8 +3681,9 @@ class MainActivity : AppCompatActivity() {
             urlInput.setText(shown)
         }
         val blocked = tab.blockedCount.get()
-        shieldText.text = if (blocked > 0) "🛡 " + blocked else "🛡"
+        shieldText.text = if (blocked > 0) "SHIELD " + blocked else "SHIELD"
         backBtn.alpha = if (tab.webView.canGoBack() || tab.url != START_URL) 1f else 0.35f
+        updateBookmarkIndicator(tab)
     }
 
     private fun refreshTabUi() {
@@ -2771,10 +3721,11 @@ class MainActivity : AppCompatActivity() {
                     setOnClickListener { switchToTab(idx) }
                 }
                 val closeView = TextView(this).apply {
-                    text = " ✕"
+                    text = " x"
                     setTextColor(chromeMutedColor)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    setPadding(dp(4f), 0, dp(2f), 0)
+                    typeface = Typeface.MONOSPACE
+                    setPadding(dp(5f), 0, dp(2f), 0)
                     setOnClickListener { closeTab(idx) }
                 }
                 chip.addView(titleView)
@@ -2827,7 +3778,7 @@ class MainActivity : AppCompatActivity() {
                 ellipsize = TextUtils.TruncateAt.END
             })
             textCol.addView(TextView(this).apply {
-                text = tab.url + if (tab.frozen) " · Frozen (RAM reclaimed)" else ""
+                text = tab.url + if (tab.frozen) " - Frozen (RAM reclaimed)" else ""
                 setTextColor(chromeMutedColor)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 typeface = Typeface.MONOSPACE
@@ -2835,13 +3786,13 @@ class MainActivity : AppCompatActivity() {
                 ellipsize = TextUtils.TruncateAt.END
             })
             card.addView(textCol)
-            card.addView(makeIconBtn("✕", chromeMutedColor, 14f) { closeTab(idx) })
+            card.addView(makeIconBtn("Close", chromeMutedColor, 11f) { closeTab(idx) })
             list.addView(card)
         }
     }
 
     private fun refreshDownloadsUi() {
-        downloadsToggleLabel?.text = "↓ (" + downloads.size + ")"
+        downloadsToggleLabel?.text = "DL (" + downloads.size + ")"
         val list = downloadsList ?: return
         list.removeAllViews()
         if (downloads.isEmpty()) {
@@ -2854,7 +3805,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             downloads.take(8).forEach { dl ->
                 val item = TextView(this).apply {
-                    text = "✓ " + dl.filename
+                    text = "[Saved] " + dl.filename
                     setTextColor(chromeTextColor)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     typeface = Typeface.MONOSPACE
@@ -2951,7 +3902,7 @@ class MainActivity : AppCompatActivity() {
             setTypeface(null, Typeface.BOLD)
         }
         header.addView(headerTitle)
-        header.addView(makeIconBtn("✕", chromeMutedColor, 16f) { toggleSettings(forceClose = true) })
+        header.addView(makeIconBtn("Close", chromeMutedColor, 12f) { toggleSettings(forceClose = true) })
         overlay.addView(header)
 
         val tabsScroll = HorizontalScrollView(this).apply {
@@ -3141,22 +4092,38 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderGeneralSettings(content: LinearLayout) {
-        addSectionHeading(content, "Theme Mode")
-        val themeRow = LinearLayout(this).apply {
+        addSectionHeading(content, "Theme Mode (5 Palettes)")
+        val themeRow1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6f)
+            }
+        }
+        listOf(Pair("light", "Light"), Pair("sepia", "Warm Paper"), Pair("graphite", "Graphite")).forEach { (id, label) ->
+            val btn = makeSmallButton(label, effectiveTheme == id) {
+                prefs.edit().putString("theme_mode", id).putString("reopen_settings_tab", "general").commit()
+                recreate()
+            }
+            btn.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6f) }
+            themeRow1.addView(btn)
+        }
+        content.addView(themeRow1)
+
+        val themeRow2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(8f)
             }
         }
-        listOf(Pair("amoled", "AMOLED"), Pair("graphite", "Graphite"), Pair("light", "Light")).forEach { (id, label) ->
+        listOf(Pair("midnight", "Midnight Navy"), Pair("amoled", "AMOLED Black")).forEach { (id, label) ->
             val btn = makeSmallButton(label, effectiveTheme == id) {
-                prefs.edit().putString("theme_mode", id).putString("reopen_settings_tab", "general").apply()
+                prefs.edit().putString("theme_mode", id).putString("reopen_settings_tab", "general").commit()
                 recreate()
             }
             btn.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6f) }
-            themeRow.addView(btn)
+            themeRow2.addView(btn)
         }
-        content.addView(themeRow)
+        content.addView(themeRow2)
 
         addSectionHeading(content, "Address Bar Position")
         val barRow = LinearLayout(this).apply {
@@ -3167,13 +4134,13 @@ class MainActivity : AppCompatActivity() {
         }
         val bottomBtn = makeSmallButton("Bottom Bar", useBottomOmnibox) {
             setModuleInstalled("bottom-omnibox", true)
-            prefs.edit().putString("reopen_settings_tab", "general").apply()
+            prefs.edit().putString("reopen_settings_tab", "general").commit()
             recreate()
         }
         bottomBtn.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6f) }
         val topBtn = makeSmallButton("Top Bar", !useBottomOmnibox) {
             setModuleInstalled("bottom-omnibox", false)
-            prefs.edit().putString("reopen_settings_tab", "general").apply()
+            prefs.edit().putString("reopen_settings_tab", "general").commit()
             recreate()
         }
         topBtn.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -3190,7 +4157,7 @@ class MainActivity : AppCompatActivity() {
         }
         listOf(Pair("duckduckgo", "DDG"), Pair("google", "Google"), Pair("brave", "Brave"), Pair("startpage", "Start"), Pair("kagi", "Kagi")).forEach { (id, label) ->
             val btn = makeSmallButton(label, activeSearchId == id) {
-                prefs.edit().putString("search_engine", id).apply()
+                prefs.edit().putString("search_engine", id).commit()
                 urlInput.hint = "Search " + searchMeta(id).first + " or URL"
                 currentTab()?.let { if (it.url == START_URL) loadStartPage(it) }
                 renderSettingsUi()
@@ -3209,7 +4176,7 @@ class MainActivity : AppCompatActivity() {
         }
         listOf(85, 100, 115, 125).forEach { pct ->
             val btn = makeSmallButton(pct.toString() + "%", activeFontScale == pct) {
-                prefs.edit().putInt("font_scale", pct).apply()
+                prefs.edit().putInt("font_scale", pct).commit()
                 tabs.forEach { it.webView.settings.textZoom = pct }
                 renderSettingsUi()
             }
@@ -3219,17 +4186,27 @@ class MainActivity : AppCompatActivity() {
         content.addView(zoomRow)
 
         addSectionHeading(content, "Quick Privacy & Protection")
-        addToggleRow(content, "Ad & Tracker Shield", "Block ad networks & tracking scripts", adShieldEnabled) { next ->
+        addToggleRow(content, "Ad & Tracker Shield", "Block 120+ ad networks & collapse ad banners", adShieldEnabled) { next ->
             setModuleInstalled("ad-tracker-shield", next)
             shieldText.visibility = if (next) View.VISIBLE else View.GONE
+            currentTab()?.let { tab ->
+                if (tab.url != START_URL) {
+                    if (next) injectAllRuntimeHooks(tab.webView, tab) else tab.webView.reload()
+                }
+            }
             renderSettingsUi()
         }
         addToggleRow(content, "HTTPS-Only Guard", "Automatically upgrade http:// to https://", httpsUpgradeEnabled) { next ->
             setModuleInstalled("https-upgrade", next)
             renderSettingsUi()
         }
-        addToggleRow(content, "Cookie Banner Zapper", "Auto-hide GDPR cookie walls & scroll locks", cookieZapEnabled) { next ->
+        addToggleRow(content, "Cookie Banner Zapper", "Block CMP scripts, decline cookies & unlock scroll", cookieZapEnabled) { next ->
             setModuleInstalled("cookie-banner-zap", next)
+            currentTab()?.let { tab ->
+                if (tab.url != START_URL) {
+                    if (next) injectAllRuntimeHooks(tab.webView, tab) else tab.webView.reload()
+                }
+            }
             renderSettingsUi()
         }
         addToggleRow(content, "Force Dark Web Pages", "Darken bright websites automatically", forceDarkEnabled) { next ->
@@ -3460,9 +4437,10 @@ class MainActivity : AppCompatActivity() {
                         currentTab()?.let { if (it.url == START_URL) loadStartPage(it) }
                     }
                     if (structuralModules.contains(id)) {
-                        prefs.edit().putString("reopen_settings_tab", "modules").apply()
+                        prefs.edit().putString("reopen_settings_tab", "modules").commit()
                         recreate()
                     } else {
+                        currentTab()?.let { if (it.url != START_URL) it.webView.reload() }
                         renderSettingsUi()
                     }
                 } else {
@@ -3499,17 +4477,12 @@ class MainActivity : AppCompatActivity() {
     private fun renderBookmarksSettings(content: LinearLayout) {
         val current = currentTab()
         if (current != null && current.url != START_URL) {
-            val addCurrentBtn = makeSmallButton("+ Bookmark Current Page", true) {
-                val arr = loadSavedBookmarks()
-                val title = if (current.title.isNotBlank() && current.title != "New Tab") current.title else (Uri.parse(current.url).host ?: "Site")
-                val obj = JSONObject()
-                obj.put("title", title.take(28))
-                obj.put("url", current.url)
-                obj.put("accent", BuildConfig.ACCENT_HEX)
-                obj.put("letter", title.take(1).uppercase())
-                arr.put(obj)
-                saveBookmarks(arr)
-                Toast.makeText(this, "Bookmarked " + title, Toast.LENGTH_SHORT).show()
+            val alreadySaved = isUrlBookmarked(current.url)
+            val addCurrentBtn = makeSmallButton(
+                if (alreadySaved) "Remove Current Page from Bookmarks" else "+ Bookmark Current Page",
+                !alreadySaved
+            ) {
+                toggleBookmarkCurrentPage()
                 renderSettingsUi()
             }
             addCurrentBtn.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -3520,7 +4493,7 @@ class MainActivity : AppCompatActivity() {
 
         addSectionHeading(content, "Add New Bookmark")
         val titleInput = EditText(this).apply {
-            hint = "Bookmark title (e.g. Wikipedia)"
+            hint = "Bookmark title (optional)"
             background = roundedBox(inputBgColor, inputBorderColor, 8f, 1f)
             setTextColor(chromeTextColor)
             setHintTextColor(chromeMutedColor)
@@ -3532,7 +4505,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val linkInput = EditText(this).apply {
-            hint = "https://example.com"
+            hint = "example.com or https://example.com"
             background = roundedBox(inputBgColor, inputBorderColor, 8f, 1f)
             setTextColor(chromeTextColor)
             setHintTextColor(chromeMutedColor)
@@ -3546,21 +4519,29 @@ class MainActivity : AppCompatActivity() {
         content.addView(titleInput)
         content.addView(linkInput)
         val saveBmBtn = makeSmallButton("+ Save Bookmark", true) {
-            val t = titleInput.text.toString().trim()
             val rawU = linkInput.text.toString().trim()
-            if (t.isEmpty() || rawU.isEmpty()) {
-                Toast.makeText(this, "Enter both a title and URL", Toast.LENGTH_SHORT).show()
+            if (rawU.isEmpty()) {
+                Toast.makeText(this, "Enter a website URL or domain", Toast.LENGTH_SHORT).show()
                 return@makeSmallButton
             }
             val normalized = if (rawU.startsWith("http://") || rawU.startsWith("https://")) rawU else "https://" + rawU
+            val derivedHost = (Uri.parse(normalized).host ?: rawU).removePrefix("www.")
+            val t = titleInput.text.toString().trim().ifEmpty { derivedHost }
             val arr = loadSavedBookmarks()
+            val next = JSONArray()
+            for (i in 0 until arr.length()) {
+                val existing = arr.optJSONObject(i) ?: continue
+                if (existing.optString("url") != normalized) next.put(existing)
+            }
             val obj = JSONObject()
-            obj.put("title", t.take(28))
+            obj.put("title", t.take(32))
             obj.put("url", normalized)
             obj.put("accent", BuildConfig.ACCENT_HEX)
             obj.put("letter", t.take(1).uppercase())
-            arr.put(obj)
-            saveBookmarks(arr)
+            next.put(obj)
+            saveBookmarks(next)
+            hideKeyboard()
+            Toast.makeText(this, "Saved bookmark: " + t.take(32), Toast.LENGTH_SHORT).show()
             renderSettingsUi()
         }
         saveBmBtn.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -3569,7 +4550,7 @@ class MainActivity : AppCompatActivity() {
         content.addView(saveBmBtn)
 
         val arr = loadSavedBookmarks()
-        addSectionHeading(content, "Saved Bookmarks (" + arr.length() + ")")
+        addSectionHeading(content, "Saved Bookmarks (" + arr.length() + ") - Tap to Open")
         if (arr.length() == 0) {
             content.addView(TextView(this).apply {
                 text = "No bookmarks saved yet."
@@ -3579,6 +4560,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
+                val bmUrl = obj.optString("url", "")
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -3591,6 +4573,11 @@ class MainActivity : AppCompatActivity() {
                 val col = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    setOnClickListener {
+                        if (bmUrl.isNotBlank()) {
+                            navigateCurrent(bmUrl)
+                        }
+                    }
                 }
                 col.addView(TextView(this).apply {
                     text = obj.optString("title", "Site")
@@ -3599,7 +4586,7 @@ class MainActivity : AppCompatActivity() {
                     setTypeface(null, Typeface.BOLD)
                 })
                 col.addView(TextView(this).apply {
-                    text = obj.optString("url", "")
+                    text = bmUrl
                     setTextColor(chromeMutedColor)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                     typeface = Typeface.MONOSPACE
@@ -3607,7 +4594,7 @@ class MainActivity : AppCompatActivity() {
                     ellipsize = TextUtils.TruncateAt.END
                 })
                 row.addView(col)
-                row.addView(makeIconBtn("✕", Color.parseColor("#DC2626"), 14f) {
+                row.addView(makeIconBtn("Remove", Color.parseColor("#DC2626"), 11f) {
                     val next = JSONArray()
                     for (j in 0 until arr.length()) {
                         if (j != i) next.put(arr.get(j))
@@ -3671,6 +4658,56 @@ class MainActivity : AppCompatActivity() {
         })
         content.addView(searchRow)
 
+        val chromeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8f)
+            }
+        }
+        val chromeBox = EditText(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6f) }
+            hint = "Chrome Web Store URL or 32-char ID..."
+            background = roundedBox(inputBgColor, inputBorderColor, if (isAuroraUi) 12f else 8f, 1f)
+            setTextColor(chromeTextColor)
+            setHintTextColor(chromeMutedColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+            setSingleLine(true)
+        }
+        chromeRow.addView(chromeBox)
+        chromeRow.addView(makeSmallButton("Get Chrome", true) {
+            val raw = chromeBox.text.toString().trim()
+            hideKeyboard()
+            fetchAndInstallChromeExtension(raw)
+        })
+        content.addView(chromeRow)
+
+        val srcScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6f)
+            }
+        }
+        val srcRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf(
+            Pair("all", "All Sources"),
+            Pair("chrome-web-store", "Chrome Web Store"),
+            Pair("modula", "Modula Native")
+        ).forEach { (sid, label) ->
+            val sel = storeSourceFilter == sid
+            val chip = makeSmallButton(label, sel) {
+                storeSourceFilter = sid
+                renderSettingsUi()
+            }
+            chip.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(6f)
+            }
+            srcRow.addView(chip)
+        }
+        srcScroll.addView(srcRow)
+        content.addView(srcScroll)
+
         val catScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -3716,6 +4753,8 @@ class MainActivity : AppCompatActivity() {
             val cat = obj.optString("category", "utility")
             val author = obj.optString("author", "Modula")
             val sizeKb = obj.optDouble("sizeKb", 2.2)
+            val src = obj.optString("source", if (id.startsWith("cws-")) "chrome-web-store" else "modula")
+            if (storeSourceFilter != "all" && src != storeSourceFilter) continue
             if (storeCategoryFilter != "all" && cat != storeCategoryFilter) continue
             if (sq.isNotEmpty() && !name.lowercase().contains(sq) && !desc.lowercase().contains(sq)) continue
             installedShown += 1
@@ -3723,6 +4762,7 @@ class MainActivity : AppCompatActivity() {
             val latest = obj.optString("latestVersion", ver)
             val enabled = obj.optBoolean("enabled", true)
             val hasUpdate = ver != latest
+            val srcTag = if (src == "chrome-web-store") "[Chrome Store] " else ""
 
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -3747,7 +4787,7 @@ class MainActivity : AppCompatActivity() {
                 setTypeface(null, Typeface.BOLD)
             })
             infoCol.addView(TextView(this).apply {
-                text = "v" + ver + " · " + sizeKb + " KB · " + author + (if (hasUpdate) " → v" + latest else "")
+                text = srcTag + "v" + ver + " - " + sizeKb + " KB - " + author + (if (hasUpdate) " -> v" + latest else "")
                 setTextColor(chromeMutedColor)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 typeface = Typeface.MONOSPACE
@@ -3755,18 +4795,25 @@ class MainActivity : AppCompatActivity() {
             topRow.addView(infoCol)
 
             val toggleBtn = makeSmallButton(if (enabled) "ON" else "OFF", enabled) {
-                obj.put("enabled", !enabled)
+                val nextEnabled = !enabled
+                obj.put("enabled", nextEnabled)
                 saveExtensions(installedList)
+                currentTab()?.let { tab ->
+                    if (tab.url != START_URL) {
+                        if (nextEnabled) injectAllRuntimeHooks(tab.webView, tab) else tab.webView.reload()
+                    }
+                }
                 renderSettingsUi()
             }
             topRow.addView(toggleBtn)
 
-            topRow.addView(makeIconBtn("✕", Color.parseColor("#DC2626"), 14f) {
+            topRow.addView(makeIconBtn("Remove", Color.parseColor("#DC2626"), 11f) {
                 val next = JSONArray()
                 for (j in 0 until installedList.length()) {
                     if (j != i) next.put(installedList.get(j))
                 }
                 saveExtensions(next)
+                currentTab()?.let { if (it.url != START_URL) it.webView.reload() }
                 Toast.makeText(this, "Removed " + name + " (freed " + sizeKb + " KB)", Toast.LENGTH_SHORT).show()
                 renderSettingsUi()
             })
@@ -3785,7 +4832,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (installedShown == 0) {
             content.addView(TextView(this).apply {
-                text = "No extensions stored on device yet (0 KB used). Fetch any add-on online below."
+                text = "No matching extensions on device yet. Fetch any Chrome Store or Modula add-on below."
                 setTextColor(chromeMutedColor)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             })
@@ -3823,10 +4870,13 @@ class MainActivity : AppCompatActivity() {
                 val rating = obj.optString("rating", "4.8")
                 val latest = obj.optString("latestVersion", "1.0.0")
                 val sizeKb = obj.optDouble("sizeKb", 2.2)
+                val src = obj.optString("source", if (id.startsWith("cws-")) "chrome-web-store" else "modula")
+                if (storeSourceFilter != "all" && src != storeSourceFilter) continue
                 if (storeCategoryFilter != "all" && cat != storeCategoryFilter) continue
                 if (sq.isNotEmpty() && !name.lowercase().contains(sq) && !desc.lowercase().contains(sq)) continue
                 storeShown += 1
                 val isBusy = busyPackageId == ("ext:" + id)
+                val srcLabel = if (src == "chrome-web-store") "Chrome Store" else "Modula"
 
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -3853,14 +4903,14 @@ class MainActivity : AppCompatActivity() {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 })
                 col.addView(TextView(this).apply {
-                    text = "★ " + rating + " · " + sizeKb + " KB · " + author + " · v" + latest
+                    text = srcLabel + " - Rating " + rating + " - " + sizeKb + " KB - " + author + " - v" + latest
                     setTextColor(chromeMutedColor)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
                     typeface = Typeface.MONOSPACE
                     setPadding(0, dp(2f), 0, 0)
                 })
                 row.addView(col)
-                row.addView(makeSmallButton(if (isBusy) "Fetching..." else "Get", !isBusy) {
+                row.addView(makeSmallButton(if (isBusy) "Fetching..." else "Install", !isBusy) {
                     if (!isBusy) fetchAndInstallExtension(id, name, isUpdate = false)
                 })
                 content.addView(row)
@@ -3925,10 +4975,14 @@ class MainActivity : AppCompatActivity() {
             obj.put("installed", true)
             obj.put("enabled", true)
             obj.put("builtIn", false)
+            obj.put("source", "modula")
             obj.put("script", c.take(4096))
             next.put(obj)
             saveExtensions(next)
-            Toast.makeText(this, "Installed " + n, Toast.LENGTH_SHORT).show()
+            currentTab()?.let { tab ->
+                if (tab.url != START_URL) injectAllRuntimeHooks(tab.webView, tab)
+            }
+            Toast.makeText(this, "Installed & activated " + n, Toast.LENGTH_SHORT).show()
             renderSettingsUi()
         }
         installCustomBtn.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -4081,7 +5135,7 @@ class MainActivity : AppCompatActivity() {
         })
         content.addView(statusCard)
 
-        val checkBtn = makeSmallButton("↻ Check Online for Updates", false) {
+        val checkBtn = makeSmallButton("Check Online for Updates", false) {
             updateStatusMessage = "Contacting online registry..."
             renderSettingsUi()
             fetchOnlineCatalog(force = true) {

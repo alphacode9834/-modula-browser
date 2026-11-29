@@ -307,16 +307,33 @@ class ChromiumEngine(private val webView: WebView) {
     }
 
     fun loadStartPage() {
-        val dark = ModuleRegistry.THEME_ENGINE && BuildConfig.THEME_MODE != "light"
+        val dark = ModuleRegistry.THEME_ENGINE && BuildConfig.THEME_MODE != "light" && BuildConfig.THEME_MODE != "sepia"
         val bg = when {
             !ModuleRegistry.THEME_ENGINE -> "#FFFFFF"
             BuildConfig.THEME_MODE == "amoled" -> "#000000"
+            BuildConfig.THEME_MODE == "midnight" -> "#091124"
             BuildConfig.THEME_MODE == "graphite" -> "#0F172A"
+            BuildConfig.THEME_MODE == "sepia" -> "#F7F1E3"
             else -> "#FFFFFF"
         }
-        val fg = if (dark) "#F8FAFC" else "#0F172A"
-        val cardBg = if (dark) "#111827" else "#F8FAFC"
-        val border = if (dark) "#1F2937" else "#E2E8F0"
+        val fg = when {
+            dark -> "#F8FAFC"
+            BuildConfig.THEME_MODE == "sepia" -> "#2D2418"
+            else -> "#0F172A"
+        }
+        val cardBg = when {
+            BuildConfig.THEME_MODE == "amoled" -> "#0E0E11"
+            BuildConfig.THEME_MODE == "midnight" -> "#12203E"
+            dark -> "#111827"
+            BuildConfig.THEME_MODE == "sepia" -> "#EDE3CE"
+            else -> "#F8FAFC"
+        }
+        val border = when {
+            BuildConfig.THEME_MODE == "midnight" -> "#243B67"
+            dark -> "#1F2937"
+            BuildConfig.THEME_MODE == "sepia" -> "#D6C7A9"
+            else -> "#E2E8F0"
+        }
 
         val dialScript = if (ModuleRegistry.SPEED_DIAL) {
             """
@@ -424,16 +441,22 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val dark = ModuleRegistry.THEME_ENGINE && BuildConfig.THEME_MODE != "light"
+        val dark = ModuleRegistry.THEME_ENGINE && BuildConfig.THEME_MODE != "light" && BuildConfig.THEME_MODE != "sepia"
         val bgColor = Color.parseColor(
             when {
                 !ModuleRegistry.THEME_ENGINE -> "#FFFFFF"
                 BuildConfig.THEME_MODE == "amoled" -> "#000000"
+                BuildConfig.THEME_MODE == "midnight" -> "#091124"
                 BuildConfig.THEME_MODE == "graphite" -> "#0F172A"
+                BuildConfig.THEME_MODE == "sepia" -> "#F7F1E3"
                 else -> "#FFFFFF"
             }
         )
-        val fgColor = if (dark) Color.WHITE else Color.parseColor("#0F172A")
+        val fgColor = when {
+            dark -> Color.WHITE
+            BuildConfig.THEME_MODE == "sepia" -> Color.parseColor("#2D2418")
+            else -> Color.parseColor("#0F172A")
+        }
         val accentColor = Color.parseColor(
             if (ModuleRegistry.THEME_ENGINE) BuildConfig.ACCENT_HEX else "#2563EB"
         )

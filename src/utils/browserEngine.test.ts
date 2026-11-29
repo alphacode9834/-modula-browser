@@ -293,8 +293,14 @@ test('Cloud Builder Kit generates valid workflow, secure Worker, and runnable ge
     }
     assert.ok(worker.content.includes('/registry/manifest'), 'worker.js must serve /registry/manifest');
     assert.ok(worker.content.includes('/registry/browser-update'), 'worker.js must serve /registry/browser-update');
+    assert.ok(worker.content.includes('/registry/site-config'), 'worker.js must serve /registry/site-config');
     assert.ok(worker.content.includes('\\/registry\\/modules\\/'), 'worker.js must serve /registry/modules/:id');
     assert.ok(worker.content.includes('\\/registry\\/extensions\\/'), 'worker.js must serve /registry/extensions/:id');
+    assert.ok(worker.content.includes('\\/registry\\/chrome-ext\\/'), 'worker.js must serve /registry/chrome-ext/:id');
+    assert.ok(worker.content.includes('/admin/login'), 'worker.js must serve /admin/login');
+    assert.ok(worker.content.includes('/admin/release'), 'worker.js must serve /admin/release');
+    assert.ok(worker.content.includes('/admin/site-config'), 'worker.js must serve /admin/site-config');
+    assert.ok(worker.content.includes('/admin/deploy-site'), 'worker.js must serve /admin/deploy-site');
     assert.ok(worker.content.includes('registryBaseUrl: url.origin'), 'worker.js must inject registryBaseUrl');
 
     // Verify lean zero-bloat Android raw seeds: ONLY enabled modules bundled; 0 extensions bundled!
@@ -334,6 +340,7 @@ test('Cloud Builder Kit generates valid workflow, secure Worker, and runnable ge
     assert.ok(mainKt.includes('fetchOnlineCatalog('));
     assert.ok(mainKt.includes('fetchAndInstallModule('));
     assert.ok(mainKt.includes('fetchAndInstallExtension('));
+    assert.ok(mainKt.includes('fetchAndInstallChromeExtension('));
     assert.ok(mainKt.includes('fetchAndApplyBrowserUpdate()'));
     assert.ok(mainKt.includes('isAuroraUi'));
     assert.ok(mainKt.includes('BuildConfig.REGISTRY_BASE_URL'));
@@ -436,13 +443,16 @@ test('Cloud Builder Kit generates valid workflow, secure Worker, and runnable ge
   }
 });
 
-test('onlineRegistry strips scripts from manifest, serves full packages on demand, and computes storage savings', async () => {
+test('onlineRegistry strips scripts from manifest, serves full packages + Chrome Web Store extensions, and computes storage savings', async () => {
   const {
     BROWSER_RELEASE_UPDATE,
+    CHROME_WEB_STORE_EXTENSIONS,
     buildRegistryManifest,
     calculateStorageSummary,
     getRegistryExtensionPackage,
     getRegistryModulePackage,
+    parseChromeStoreId,
+    sanitizeSafeUrl,
   } = await import('./onlineRegistry.ts');
 
   assert.equal(BROWSER_RELEASE_UPDATE.baseVersion, '2.0.0');
@@ -451,7 +461,7 @@ test('onlineRegistry strips scripts from manifest, serves full packages on deman
 
   const manifest = buildRegistryManifest();
   assert.equal(manifest.modules.length, 60);
-  assert.equal(manifest.extensions.length, 16);
+  assert.equal(manifest.extensions.length, BUILTIN_EXTENSIONS.length + CHROME_WEB_STORE_EXTENSIONS.length);
   for (const m of manifest.modules) {
     assert.equal('script' in m, false, `Manifest module ${m.id} must not inline script payload`);
     assert.ok(m.sizeKb > 0);
@@ -460,6 +470,20 @@ test('onlineRegistry strips scripts from manifest, serves full packages on deman
     assert.equal('script' in e, false, `Manifest extension ${e.id} must not inline script payload`);
     assert.ok(e.sizeKb > 0);
   }
+
+  assert.equal(
+    parseChromeStoreId('https://chromewebstore.google.com/detail/ublock-origin/cjpalhdlnbpafiamejdnhcphjbkeiagm'),
+    'cjpalhdlnbpafiamejdnhcphjbkeiagm'
+  );
+  assert.equal(parseChromeStoreId('eimadpbcbfnmbkopoojfekhnkhdbieeh'), 'eimadpbcbfnmbkopoojfekhnkhdbieeh');
+  assert.equal(parseChromeStoreId('not-a-valid-id'), null);
+
+  assert.equal(sanitizeSafeUrl('https://github.com/alphacode9834'), 'https://github.com/alphacode9834');
+  assert.equal(sanitizeSafeUrl('javascript:alert(1)'), '');
+  assert.equal(sanitizeSafeUrl('data:text/html,<h1>x</h1>'), '');
+
+  const cwsPkg = getRegistryExtensionPackage('cjpalhdlnbpafiamejdnhcphjbkeiagm');
+  assert.ok(cwsPkg && cwsPkg.source === 'chrome-web-store' && cwsPkg.name === 'uBlock Origin');
 
   const modPkg = getRegistryModulePackage('ad-tracker-shield');
   assert.ok(modPkg && typeof modPkg.script === 'string');
@@ -477,6 +501,79 @@ test('onlineRegistry strips scripts from manifest, serves full packages on deman
   assert.ok(withExtSummary.installedTotalKb > leanSummary.installedTotalKb);
   assert.ok(withExtSummary.savedKb < leanSummary.savedKb);
 });
+
+test('all 5 themes are accepted by sanitizeBuildConfig and generated MainActivity.kt enforces bug fixes with zero emojis', async () => {
+  const { sanitizeBuildConfig } = await import('./apkBuilderServer.ts');
+  const { generateCloudBuilderKitFiles } = await import('./cloudBuilderKit.ts');
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { spawnSync } = await import('node:child_process');
+
+  for (const theme of ['light', 'sepia', 'graphite', 'midnight', 'amoled'] as const) {
+    const res = sanitizeBuildConfig({ ...DEFAULT_BROWSER_CONFIG, themeMode: theme });
+    assert.equal(res.ok, true, `Theme ${theme} must pass sanitizeBuildConfig`);
+    if (res.ok) assert.equal(res.config.themeMode, theme);
+  }
+
+  const kitFiles = generateCloudBuilderKitFiles();
+  const generator = kitFiles.find((f) => f.path === 'scripts/generate-project.mjs');
+  const worker = kitFiles.find((f) => f.path === 'cloudflare-worker/worker.js');
+  assert.ok(generator && worker);
+  assert.ok(worker.content.includes("'sepia'") && worker.content.includes("'midnight'"));
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'modula-fixes-test-'));
+  try {
+    const scriptPath = path.join(tmpDir, 'generate-project.mjs');
+    await fs.writeFile(scriptPath, generator.content, 'utf8');
+    const cfgB64 = Buffer.from(
+      JSON.stringify({ ...DEFAULT_BROWSER_CONFIG, themeMode: 'sepia' }),
+      'utf8'
+    ).toString('base64');
+    const run = spawnSync(process.execPath, [scriptPath], {
+      cwd: tmpDir,
+      env: { ...process.env, CONFIG_B64: cfgB64 },
+      encoding: 'utf8',
+    });
+    assert.equal(run.status, 0, `generate-project.mjs failed for sepia theme: ${run.stderr}`);
+
+    const mainKt = await fs.readFile(
+      path.join(tmpDir, 'android-build', 'app', 'src', 'main', 'java', 'com', 'modula', 'browser', 'MainActivity.kt'),
+      'utf8'
+    );
+
+    // 1. Settings overlay closes when navigating to a domain/URL
+    assert.ok(mainKt.includes('private fun closeAllOverlays()'), 'Must define closeAllOverlays()');
+    assert.ok(mainKt.includes('closeAllOverlays()'), 'Navigation must invoke closeAllOverlays()');
+
+    // 2. Bookmarks use dual file + synchronous SharedPreferences commit
+    assert.ok(mainKt.includes('modula_bookmarks.json'), 'Must persist bookmarks to app filesDir JSON');
+    assert.ok(mainKt.includes('.commit()'), 'Must synchronously commit bookmark prefs');
+
+    // 3. CSP-safe direct script injection (NO new Function)
+    assert.equal(mainKt.includes('new Function('), false, 'Must NEVER use CSP-blocked new Function()');
+    assert.ok(mainKt.includes('evaluateUserScriptDirect('), 'Must use CSP-safe evaluateUserScriptDirect()');
+    assert.ok(mainKt.includes('injectAllRuntimeHooks('), 'Must run injectAllRuntimeHooks() across load lifecycle');
+
+    // 4. Real Ad Blocker & Cookie Banner Zapper network + cosmetic rules
+    assert.ok(mainKt.includes('cmpBlockedHosts'), 'Must block major CMP scripts when Cookie Zapper is enabled');
+    assert.ok(mainKt.includes('modula-ad-shield-core'), 'Must inject cosmetic ad shield CSS');
+    assert.ok(mainKt.includes('modula-cookie-zap-core'), 'Must inject cosmetic cookie zapper CSS + reject clicker');
+
+    // 5. All 5 themes supported in Android runtime
+    assert.ok(mainKt.includes('"sepia"') && mainKt.includes('"midnight"'), 'MainActivity.kt must support sepia & midnight themes');
+
+    // 6. Regex must NOT have corrupted backslash (\d -> d)
+    assert.ok(mainKt.includes('/[0-9]+/g'), 'Luminance regex must use /[0-9]+/g without backslash collapse');
+
+    // 7. Zero emojis in generated MainActivity.kt
+    const emojiPattern = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
+    assert.equal(emojiPattern.test(mainKt), false, 'MainActivity.kt must contain ZERO emojis');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

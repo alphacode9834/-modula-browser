@@ -1,0 +1,69 @@
+{
+  "release": {
+    "baseVersion": "2.0.0",
+    "latestVersion": "2.1.0",
+    "releaseName": "Aurora UI Overhaul",
+    "sizeKb": 18.4,
+    "publishedAt": "2026-11-28",
+    "highlights": [
+      "Floating frosted-glass omnibox bar with crisp elevation & thumb-friendly dock",
+      "Redesigned Start Page with ambient accent glow, glass search bar & tactile cards",
+      "Chrome Web Store extension compatibility layer with on-demand online fetching",
+      "Live GitHub-synced OTA browser updates & storage-saving modular packages"
+    ]
+  },
+  "customExtensions": [],
+  "siteConfig": {
+    "maintenanceMode": false,
+    "builderPaused": false,
+    "announcementBar": {
+      "enabled": true,
+      "label": "Release v2.1.0",
+      "message": "Modula v2.1.0 Aurora UI & Chrome Web Store extensions are now live via GitHub + Cloudflare.",
+      "ctaText": "Open GitHub",
+      "ctaUrl": "https://github.com/alphacode9834/-modula-browser"
+    },
+    "adSpaces": [
+      {
+        "id": "space-header-strip",
+        "placement": "header-strip",
+        "enabled": true,
+        "label": "Featured",
+        "title": "Build Lean Android Browsers in the Cloud",
+        "description": "Free GitHub Actions + Cloudflare Worker compilation with zero-bloat on-demand module fetching.",
+        "ctaText": "View Repository",
+        "ctaUrl": "https://github.com/alphacode9834/-modula-browser"
+      },
+      {
+        "id": "space-sidebar-card",
+        "placement": "sidebar-card",
+        "enabled": true,
+        "label": "Sponsor Space",
+        "title": "Chrome Web Store Support",
+        "description": "Install popular Chrome extensions directly inside Settings → Ext Store without bloating your APK.",
+        "ctaText": "Browse Chrome Store",
+        "ctaUrl": "https://chromewebstore.google.com"
+      },
+      {
+        "id": "space-footer-banner",
+        "placement": "footer-banner",
+        "enabled": false,
+        "label": "Partner",
+        "title": "Host Your Own Modula Mirror",
+        "description": "Fork the Modula Browser Studio repo and publish updates from /admin.html in seconds.",
+        "ctaText": "Learn More",
+        "ctaUrl": "https://github.com/alphacode9834/-modula-browser"
+      }
+    ],
+    "popup": {
+      "enabled": true,
+      "delaySeconds": 18,
+      "label": "New Update Available",
+      "title": "Modula v2.1.0 + Chrome Extensions",
+      "message": "Try the redesigned Aurora UI in the live preview and install Chrome Web Store extensions on demand to keep your Android APK tiny.",
+      "ctaText": "Explore GitHub",
+      "ctaUrl": "https://github.com/alphacode9834/-modula-browser",
+      "dismissText": "Maybe later"
+    }
+  }
+}

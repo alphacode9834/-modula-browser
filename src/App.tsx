@@ -8,6 +8,11 @@ import { LiveBrowserPreview } from './components/LiveBrowserPreview';
 import { ModulesPanel } from './components/ModulesPanel';
 import { PerformanceStrip } from './components/PerformanceStrip';
 import { TopBar } from './components/TopBar';
+import {
+  AdSpaceSlot,
+  AnnouncementBar,
+  TimedSitePopup,
+} from './components/SitePromoSurfaces';
 import { DEFAULT_BROWSER_CONFIG, createEnabledMap } from './data/modules';
 import type { BrowserConfig, ModuleId, PresetId, StudioView } from './types/browser';
 import { generateAndroidProjectFiles } from './utils/apkGenerator';
@@ -19,6 +24,7 @@ import {
 } from './utils/browserEngine';
 import { createZipBlob } from './utils/zipBuilder';
 import { isValidCloudBuilderUrl } from './utils/cloudBuilderKit';
+import { DEFAULT_SITE_CONFIG, type SiteConfig } from './utils/onlineRegistry';
 
 const STORAGE_KEY = 'modula_browser_studio_config_v1';
 const CLOUD_URL_STORAGE_KEY = 'modula_cloud_builder_url_v1';
@@ -92,6 +98,7 @@ export default function App() {
   const [buildStatusText, setBuildStatusText] = useState<string | null>(null);
   const [cloudBuilderUrl, setCloudBuilderUrl] = useState<string>(loadInitialCloudBuilderUrl);
   const isPublicMode = useMemo(() => loadIsPublicMode(), []);
+  const [siteConfig, setSiteConfig] = useState<SiteConfig>(DEFAULT_SITE_CONFIG);
 
   const handleUpdateCloudBuilderUrl = (nextUrl: string) => {
     const cleaned = nextUrl.trim().replace(/\/+$/, '');
@@ -135,6 +142,36 @@ export default function App() {
       active = false;
     };
   }, [isStandaloneHtml]);
+
+  useEffect(() => {
+    let active = true;
+    const host = typeof window !== 'undefined' ? window.location.hostname.toLowerCase() : '';
+    const isStaticHost =
+      isStandaloneHtml ||
+      isPublicMode ||
+      host.endsWith('.github.io') ||
+      host.endsWith('.bonto.page') ||
+      host.endsWith('.pages.dev');
+    const endpoint = isStaticHost
+      ? cloudBuilderUrl
+        ? `${cloudBuilderUrl}/registry/site-config`
+        : ''
+      : '/api/registry/site-config';
+    if (!endpoint) return;
+    fetch(endpoint, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: SiteConfig | null) => {
+        if (active && data && data.announcementBar) {
+          setSiteConfig(data);
+        }
+      })
+      .catch(() => {
+        // Keep default site promo configuration
+      });
+    return () => {
+      active = false;
+    };
+  }, [cloudBuilderUrl, isPublicMode, isStandaloneHtml]);
 
   const metrics = useMemo(
     () => calculateMetrics(config.enabledModules),
@@ -392,8 +429,14 @@ export default function App() {
     handleExportZipFallback();
   };
 
+  const headerAdSpace = siteConfig.adSpaces.find((s) => s.placement === 'header-strip');
+  const sidebarAdSpace = siteConfig.adSpaces.find((s) => s.placement === 'sidebar-card');
+  const footerAdSpace = siteConfig.adSpaces.find((s) => s.placement === 'footer-banner');
+
   return (
     <div id="top" className="min-h-screen bg-[#F7F8FA] text-[#0F172A] flex flex-col">
+      <AnnouncementBar bar={siteConfig.announcementBar} />
+
       <TopBar
         activeView={activeView}
         onSelectView={(view) => {
@@ -404,6 +447,15 @@ export default function App() {
         isBuildingApk={isBuildingApk}
         apkFilename={apkFilename}
       />
+
+      {siteConfig.maintenanceMode && (
+        <div
+          role="status"
+          className="bg-[#FFFBEB] border-b border-[#FDE68A] text-[#92400E] text-xs font-medium py-2 px-4 text-center"
+        >
+          Scheduled maintenance in progress — live preview stays available while cloud builds update.
+        </div>
+      )}
 
       {/* Export Status Notification */}
       {exportNotice && (
@@ -433,6 +485,12 @@ export default function App() {
         <div className="mb-5">
           <PerformanceStrip metrics={metrics} />
         </div>
+
+        {headerAdSpace && headerAdSpace.enabled && (
+          <div className="mb-5">
+            <AdSpaceSlot space={headerAdSpace} />
+          </div>
+        )}
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left Workspace Column */}
@@ -504,8 +562,34 @@ export default function App() {
               onToggleFullscreen={() => setIsFullscreenPreview((v) => !v)}
               onToggleModule={handleToggleModule}
             />
+            {sidebarAdSpace && sidebarAdSpace.enabled && (
+              <AdSpaceSlot space={sidebarAdSpace} />
+            )}
           </aside>
         </div>
+
+        {footerAdSpace && footerAdSpace.enabled && (
+          <div className="mt-8">
+            <AdSpaceSlot space={footerAdSpace} />
+          </div>
+        )}
+
+        <footer className="mt-10 pt-5 border-t border-[#E4E7EC] flex flex-wrap items-center justify-between gap-3 text-xs text-[#64748B]">
+          <span>Modula Browser Studio · Modular Chromium Builder</span>
+          <div className="flex items-center gap-4">
+            <a
+              href="https://github.com/alphacode9834"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hover:text-[#0F172A] transition-colors"
+            >
+              GitHub
+            </a>
+            <a href="./admin.html" className="hover:text-[#0F172A] transition-colors">
+              Admin
+            </a>
+          </div>
+        </footer>
       </main>
 
       {/* Mobile Bottom Navigation Bar (<= 15% viewport height, >= 44px touch hitboxes) */}
@@ -570,6 +654,7 @@ export default function App() {
         onRetryBuildApk={handleBuildApkOnServer}
         onDownloadZip={handleExportZipFallback}
       />
+      <TimedSitePopup popup={siteConfig.popup} />
     </div>
   );
 }
