@@ -110,14 +110,14 @@ export function ExportPhoneModal({
     ? [
         {
           num: '01',
-          title: `Extract ${apkFilename}`,
-          detail: `Right-click ${apkFilename} on Windows 7 SP1, Windows 8.1, Windows 10, or Windows 11 (64-bit ${targetInfo.arch.toUpperCase()}) and choose Extract All.`,
+          title: `Double-click ${apkFilename}`,
+          detail: `Your Windows build downloads as a single, ready-to-run .exe for Windows 7 SP1, 8.1, 10, and 11 (64-bit ${targetInfo.arch.toUpperCase()}). No ZIP extraction, scripts, or installer wizard needed.`,
         },
         {
           num: '02',
-          title: `Run ${config.appName}.exe`,
+          title: 'Approve Windows SmartScreen (if prompted)',
           detail:
-            'Open the extracted folder and double-click the Modula executable. No admin privileges or installer wizard required.',
+            'Because custom builds are self-compiled on GitHub Actions without a paid EV certificate, click "More info" → "Run anyway" on the first launch.',
         },
         {
           num: '03',
@@ -129,7 +129,7 @@ export function ExportPhoneModal({
           num: '04',
           title: 'In-Place Updates (No Reinstall)',
           detail:
-            'Open Settings → Updates anytime to sync new browser modules and apply updates in place while keeping bookmarks, history, and Tab Islands.',
+            'Your profile is stored in %APPDATA%, and Settings → Updates syncs new modules or replaces your build in place while keeping bookmarks, history, and Tab Islands.',
         },
       ]
     : isLinux
@@ -259,10 +259,27 @@ export function ExportPhoneModal({
               <Loader2 className="w-5 h-5 text-[#2563EB] animate-spin shrink-0 mt-0.5" aria-hidden="true" />
               <div className="text-xs text-[#1E3A8A] leading-relaxed">
                 <div className="font-semibold text-sm text-[#1E3A8A]">
-                  {buildStatusText || 'Compiling signed Android APK with Gradle + R8'}
+                  {buildStatusText ||
+                    (isWindows
+                      ? `Compiling portable Windows .exe (${targetInfo.arch.toUpperCase()})`
+                      : isLinux
+                        ? `Packaging Linux Beta (${targetInfo.arch})`
+                        : 'Compiling signed Android APK with Gradle + R8')}
                 </div>
                 <p className="mt-0.5">
-                  Stripping disabled modules and signing <code className="font-mono">{apkFilename}</code>. Your download will start automatically as soon as the build finishes (usually 60–120 seconds on GitHub Actions).
+                  {isWindows ? (
+                    <>
+                      Packaging your custom modules into a single runnable <code className="font-mono">{apkFilename}</code> on GitHub Actions (usually 2–4 minutes). Your <code className="font-mono">.exe</code> download will start automatically as soon as it finishes.
+                    </>
+                  ) : isLinux ? (
+                    <>
+                      Packaging your custom modules into <code className="font-mono">{apkFilename}</code> on GitHub Actions (usually 2–4 minutes). Your download will start automatically once ready.
+                    </>
+                  ) : (
+                    <>
+                      Stripping disabled modules and signing <code className="font-mono">{apkFilename}</code>. Your download will start automatically as soon as the build finishes (usually 60–120 seconds on GitHub Actions).
+                    </>
+                  )}
                 </p>
               </div>
             </div>
@@ -273,10 +290,26 @@ export function ExportPhoneModal({
               <CheckCircle2 className="w-5 h-5 text-[#15803D] shrink-0 mt-0.5" aria-hidden="true" />
               <div className="text-xs text-[#166534] leading-relaxed">
                 <div className="font-semibold text-sm text-[#14532D]">
-                  Signed {apkFilename} downloaded
+                  {isWindows
+                    ? `Portable ${apkFilename} downloaded`
+                    : isLinux
+                      ? `Linux Beta ${apkFilename} downloaded`
+                      : `Signed ${apkFilename} downloaded`}
                 </div>
                 <p className="mt-0.5">
-                  Check your browser Downloads folder for <code className="font-mono font-semibold">{apkFilename}</code>, then follow the 4 phone steps below to install it on Android.
+                  {isWindows ? (
+                    <>
+                      Check your Downloads folder for <code className="font-mono font-semibold">{apkFilename}</code> and double-click it to launch {config.appName} directly on Windows 7+ (64-bit).
+                    </>
+                  ) : isLinux ? (
+                    <>
+                      Check your Downloads folder for <code className="font-mono font-semibold">{apkFilename}</code>, then follow the Linux Beta steps below to launch {config.appName}.
+                    </>
+                  ) : (
+                    <>
+                      Check your browser Downloads folder for <code className="font-mono font-semibold">{apkFilename}</code>, then follow the 4 phone steps below to install it on Android.
+                    </>
+                  )}
                 </p>
               </div>
             </div>
@@ -287,10 +320,14 @@ export function ExportPhoneModal({
               <AlertCircle className="w-5 h-5 text-[#DC2626] shrink-0 mt-0.5" aria-hidden="true" />
               <div className="text-xs text-[#991B1B] leading-relaxed">
                 <div className="font-semibold text-sm text-[#7F1D1D]">
-                  Direct APK compilation stopped
+                  {isWindows
+                    ? 'Windows .exe cloud build stopped'
+                    : isLinux
+                      ? 'Linux Beta cloud build stopped'
+                      : 'Direct APK compilation stopped'}
                 </div>
                 <p className="mt-0.5 whitespace-pre-wrap break-words">
-                  {errorMessage || 'The build server could not finish compiling the APK.'}
+                  {errorMessage || `The build server could not finish compiling ${apkFilename}.`}
                 </p>
               </div>
             </div>

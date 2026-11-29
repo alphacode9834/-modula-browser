@@ -38,7 +38,7 @@ import {
 } from './utils/browserEngine';
 import { createZipBlob } from './utils/zipBuilder';
 import { isValidCloudBuilderUrl } from './utils/cloudBuilderKit';
-import { DEFAULT_SITE_CONFIG, type SiteConfig } from './utils/onlineRegistry';
+import { DEFAULT_REGISTRY_BASE_URL, DEFAULT_SITE_CONFIG, type SiteConfig } from './utils/onlineRegistry';
 
 const STORAGE_KEY = 'modula_browser_studio_config_v1';
 const CLOUD_URL_STORAGE_KEY = 'modula_cloud_builder_url_v1';
@@ -59,7 +59,7 @@ function loadInitialCloudBuilderUrl(): string {
   } catch {
     // Ignore storage errors
   }
-  return '';
+  return DEFAULT_REGISTRY_BASE_URL;
 }
 
 function loadIsPublicMode(): boolean {
@@ -302,10 +302,18 @@ export default function App() {
 
   const handleBuildApkViaCloud = async (workerBaseUrl: string) => {
     const startedAt = Date.now();
+    const isWin = config.targetPlatform === 'windows';
+    const isLin = config.targetPlatform === 'linux';
+    const buildLabel = isWin
+      ? `Windows 7+ portable .exe (${currentTarget.arch.toUpperCase()})`
+      : isLin
+        ? `Linux Beta (${currentTarget.arch})`
+        : 'Android APK';
+
     setBuildError(null);
     setLastBuildMs(null);
     setIsBuildingApk(true);
-    setBuildStatusText('Starting free cloud Android build on GitHub Actions...');
+    setBuildStatusText(`Starting free cloud ${buildLabel} build on GitHub Actions...`);
     setExportModalPhase('compiling');
     setExportModalOpen(true);
 
@@ -325,7 +333,7 @@ export default function App() {
       }
 
       const buildId = startData.buildId;
-      const deadline = Date.now() + 6 * 60 * 1000;
+      const deadline = Date.now() + 10 * 60 * 1000;
 
       while (Date.now() < deadline) {
         const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
@@ -334,24 +342,25 @@ export default function App() {
           status?: string;
           downloadReady?: boolean;
           apkName?: string;
+          assetName?: string;
           error?: string;
         };
 
         if (statusData.status === 'failed') {
-          throw new Error(statusData.error || 'Cloud APK build failed on GitHub Actions.');
+          throw new Error(statusData.error || `Cloud ${buildLabel} build failed on GitHub Actions.`);
         }
 
         if (statusData.downloadReady) {
-          setBuildStatusText(`Downloading signed ${apkFilename}...`);
+          setBuildStatusText(`Downloading compiled ${apkFilename}...`);
           const dlRes = await fetch(`${workerBaseUrl}/download/${buildId}`);
           if (!dlRes.ok) {
-            throw new Error('Failed to download compiled APK from cloud builder.');
+            throw new Error(`Failed to download compiled ${apkFilename} from cloud builder.`);
           }
           const blob = await dlRes.blob();
           const url = URL.createObjectURL(blob);
           const link = document.createElement('a');
           link.href = url;
-          link.download = apkFilename;
+          link.download = statusData.assetName || apkFilename;
           document.body.appendChild(link);
           link.click();
           link.remove();
@@ -365,19 +374,25 @@ export default function App() {
         }
 
         if (statusData.status === 'in_progress') {
-          setBuildStatusText(`Compiling & signing ${apkFilename} with Gradle + R8 (${elapsedSec}s)...`);
+          setBuildStatusText(
+            isWin
+              ? `Compiling portable ${apkFilename} on Windows runner (${elapsedSec}s)...`
+              : isLin
+                ? `Packaging Linux Beta ${apkFilename} (${elapsedSec}s)...`
+                : `Compiling & signing ${apkFilename} with Gradle + R8 (${elapsedSec}s)...`
+          );
         } else if (statusData.status === 'finalizing') {
-          setBuildStatusText(`Publishing signed ${apkFilename} (${elapsedSec}s)...`);
+          setBuildStatusText(`Publishing ${apkFilename} to release (${elapsedSec}s)...`);
         } else {
-          setBuildStatusText(`Queued on GitHub Actions (${elapsedSec}s)...`);
+          setBuildStatusText(`Queued ${buildLabel} on GitHub Actions (${elapsedSec}s)...`);
         }
 
         await new Promise((r) => window.setTimeout(r, 4000));
       }
 
-      throw new Error('Cloud APK build timed out after 6 minutes. Check your GitHub Actions tab.');
+      throw new Error(`Cloud ${buildLabel} build timed out after 10 minutes. Check your GitHub Actions tab.`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Cloud APK build failed.';
+      const msg = err instanceof Error ? err.message : `Cloud ${buildLabel} build failed.`;
       setBuildError(msg);
       setBuildStatusText(null);
       setExportModalPhase('error');

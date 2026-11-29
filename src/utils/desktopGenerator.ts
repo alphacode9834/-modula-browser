@@ -31,25 +31,25 @@ export const PLATFORM_TARGETS: PlatformBuildTarget[] = [
   {
     platform: 'windows',
     arch: 'amd64',
-    label: 'Windows 64-bit (AMD64 / x64)',
-    shortLabel: 'Win AMD64',
+    label: 'Windows 64-bit Portable (.exe · AMD64)',
+    shortLabel: 'Win AMD64 .exe',
     osRequirement: 'Windows 7 SP1, 8.1, 10, 11 (64-bit)',
-    minOsNote: 'Windows 7 SP1+ (64-bit only)',
+    minOsNote: 'Windows 7 SP1+ (64-bit .exe)',
     channel: 'stable',
     isBeta: false,
-    artifactExt: '-win-amd64.zip',
+    artifactExt: '-win-amd64.exe',
     electronArch: 'x64',
   },
   {
     platform: 'windows',
     arch: 'arm64',
-    label: 'Windows 64-bit (ARM64)',
-    shortLabel: 'Win ARM64',
+    label: 'Windows 64-bit Portable (.exe · ARM64)',
+    shortLabel: 'Win ARM64 .exe',
     osRequirement: 'Windows 10 / 11 on ARM (64-bit)',
-    minOsNote: 'Windows 10/11 ARM64 (64-bit only)',
+    minOsNote: 'Windows 10/11 ARM64 (64-bit .exe)',
     channel: 'stable',
     isBeta: false,
-    artifactExt: '-win-arm64.zip',
+    artifactExt: '-win-arm64.exe',
     electronArch: 'arm64',
   },
   {
@@ -195,11 +195,11 @@ export function generateDesktopProjectFiles(
       main: 'main.js',
       scripts: {
         start: 'electron .',
-        'build:win-amd64': 'electron-builder --win zip portable --x64',
-        'build:win-arm64': 'electron-builder --win zip portable --arm64',
-        'build:linux-amd64': 'electron-builder --linux tar.gz AppImage --x64',
-        'build:linux-arm64': 'electron-builder --linux tar.gz AppImage --arm64',
-        'build:linux-x86': 'electron-builder --linux tar.gz --ia32',
+        'build:win-amd64': 'electron-builder --win portable --x64 --publish never',
+        'build:win-arm64': 'electron-builder --win portable --arm64 --publish never',
+        'build:linux-amd64': 'electron-builder --linux tar.gz --x64 --publish never',
+        'build:linux-arm64': 'electron-builder --linux tar.gz --arm64 --publish never',
+        'build:linux-x86': 'electron-builder --linux tar.gz --ia32 --publish never',
       },
       dependencies: {},
       devDependencies: {
@@ -212,16 +212,18 @@ export function generateDesktopProjectFiles(
         asar: true,
         win: {
           target: [
-            { target: 'zip', arch: ['x64', 'arm64'] },
             { target: 'portable', arch: ['x64', 'arm64'] },
           ],
           verifyUpdateCodeSignature: false,
+          signAndEditExecutable: false,
+        },
+        portable: {
+          artifactName: `${appSlug}-win-\${arch}.exe`,
         },
         linux: {
           category: 'Network;WebBrowser',
           target: [
             { target: 'tar.gz', arch: ['x64', 'arm64', 'ia32'] },
-            { target: 'AppImage', arch: ['x64', 'arm64'] },
           ],
         },
       },
@@ -765,12 +767,42 @@ contextBridge.exposeInMainWorld('modulaDesktop', {
 </html>
 `;
 
-  const readmeDesktop = `# ${safeAppName} Desktop Browser (Windows 7+ & Linux Beta)
+  const buildWindowsBat = `@echo off
+setlocal
+echo ==================================================
+echo  Building ${safeAppName} Portable Windows .exe (Win 7+ 64-bit)
+echo ==================================================
+where node >nul 2>nul
+if errorlevel 1 (
+  echo ERROR: Node.js is required to compile locally. Download LTS from https://nodejs.org
+  pause
+  exit /b 1
+)
+set CSC_IDENTITY_AUTO_DISCOVERY=false
+call npm install --no-audit --no-fund
+if errorlevel 1 (
+  echo ERROR: npm install failed.
+  pause
+  exit /b 1
+)
+call npm run build:win-${target.arch === 'arm64' ? 'arm64' : 'amd64'}
+if errorlevel 1 (
+  echo ERROR: Windows .exe build failed.
+  pause
+  exit /b 1
+)
+echo.
+echo SUCCESS! Your runnable .exe is ready inside the dist\\ folder.
+explorer dist
+pause
+`;
+
+  const readmeDesktop = `# ${safeAppName} Desktop Browser (Windows 7+ .exe & Linux Beta)
 
 ## Supported Architectures
-- **Windows (Stable — Windows 7 SP1 or higher, 64-bit ONLY)**:
-  - \`AMD64\` (\`x64\`, 64-bit): \`npm run build:win-amd64\`
-  - \`ARM64\` (64-bit): \`npm run build:win-arm64\`
+- **Windows (Stable — Windows 7 SP1 or higher, 64-bit Portable \`.exe\` ONLY)**:
+  - \`AMD64\` (\`x64\`, 64-bit): \`npm run build:win-amd64\` -> single runnable \`.exe\`
+  - \`ARM64\` (64-bit): \`npm run build:win-arm64\` -> single runnable \`.exe\`
   - *Note: 32-bit Windows is intentionally excluded.*
 - **Linux (Beta)**:
   - \`AMD64\` (\`x64\`, 64-bit): \`npm run build:linux-amd64\`
@@ -778,8 +810,9 @@ contextBridge.exposeInMainWorld('modulaDesktop', {
   - \`x86\` (\`ia32\`, **32-bit Linux**): \`npm run build:linux-x86\`
 
 ## Included Features
+- **Single-File Portable \`.exe\` on Windows** (double-click to run immediately — no installer or folder extraction)
 - **Tab Islands** (collapsible color-coded tab groups) & **Drag-and-Drop Tab Reordering**
-- **In-Place Auto-Updater** (syncs updated module & extension scripts without uninstalling)
+- **In-Place Auto-Updater** (syncs updated module & extension scripts while preserving profile data in %APPDATA%)
 - **5 Themes** (Studio Light, Warm Paper, Graphite Dark, Midnight Navy, AMOLED Black)
 - **Chromium WebRequest Ad & Cookie Shield**, **Bookmarks**, **History**, **Reopen Closed Tab (Ctrl+Shift+T)**
 `;
@@ -788,7 +821,7 @@ contextBridge.exposeInMainWorld('modulaDesktop', {
     {
       path: 'package.json',
       language: 'json',
-      summary: 'Desktop Chromium package config (Win 7+ 64-bit AMD64/ARM64 & Linux Beta AMD64/ARM64/x86 32-bit)',
+      summary: 'Desktop Chromium package config (Win 7+ 64-bit Portable .exe & Linux Beta AMD64/ARM64/x86 32-bit)',
       content: packageJson,
     },
     {
@@ -810,9 +843,15 @@ contextBridge.exposeInMainWorld('modulaDesktop', {
       content: rendererHtml,
     },
     {
+      path: 'build-windows-exe.bat',
+      language: 'bash',
+      summary: 'One-click local Windows script to compile a single runnable portable .exe if building offline',
+      content: buildWindowsBat,
+    },
+    {
       path: 'README-DESKTOP.md',
       language: 'markdown',
-      summary: 'Build & install guide for Windows 7+ (64-bit) and Linux Beta (AMD64/ARM64/x86 32-bit)',
+      summary: 'Build & install guide for Windows 7+ (64-bit .exe) and Linux Beta (AMD64/ARM64/x86 32-bit)',
       content: readmeDesktop,
     },
   ];

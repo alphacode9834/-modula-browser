@@ -281,7 +281,7 @@ export function ApkCodePanel({
               {
                 id: 'windows' as TargetPlatform,
                 title: 'Windows (Win 7+)',
-                subtitle: '64-bit ONLY (No 32-bit)',
+                subtitle: '64-bit Portable .exe (No 32-bit)',
                 badge: 'Stable',
                 icon: Monitor,
               },
@@ -464,7 +464,7 @@ export function ApkCodePanel({
                   </h2>
                 </div>
                 <p className="text-xs text-[#475569] mt-1 leading-relaxed">
-                  Connect a free <strong>GitHub Actions</strong> repo + <strong>Cloudflare Worker</strong> so anyone can click <strong>Export {apkFilename}</strong> and download a compiled Android APK, Windows 7+ (64-bit) ZIP, or Linux Beta package with true in-place updates.
+                  Connect a free <strong>GitHub Actions</strong> repo + <strong>Cloudflare Worker</strong> so anyone can click <strong>Export {apkFilename}</strong> and download a compiled Android <code className="font-mono text-[#0F172A]">.apk</code>, Windows 7+ (64-bit) portable <code className="font-mono text-[#0F172A]">.exe</code>, or Linux Beta package with true in-place updates.
                 </p>
               </div>
 

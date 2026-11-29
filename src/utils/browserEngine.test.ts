@@ -669,7 +669,11 @@ test('Windows 7+ (64-bit only) & Linux Beta (amd64/arm64/x86 32-bit) matrix, des
   // Export filenames match platform/arch
   assert.equal(
     getExportArtifactFilename('Modula', 'windows', 'amd64'),
-    'modula-win-amd64.zip'
+    'modula-win-amd64.exe'
+  );
+  assert.equal(
+    getExportArtifactFilename('Modula', 'windows', 'arm64'),
+    'modula-win-arm64.exe'
   );
   assert.equal(
     getExportArtifactFilename('Modula', 'linux', 'x86'),
@@ -685,11 +689,13 @@ test('Windows 7+ (64-bit only) & Linux Beta (amd64/arm64/x86 32-bit) matrix, des
   const pkgFile = winFiles.find((f) => f.path === 'package.json');
   const mainJs = winFiles.find((f) => f.path === 'main.js');
   const rendererHtml = winFiles.find((f) => f.path === 'renderer.html');
-  assert.ok(pkgFile && mainJs && rendererHtml);
+  const winBat = winFiles.find((f) => f.path === 'build-windows-exe.bat');
+  assert.ok(pkgFile && mainJs && rendererHtml && winBat);
 
   const parsedPkg = JSON.parse(pkgFile.content);
   assert.equal(parsedPkg.devDependencies.electron, '22.3.27', 'Must pin Electron 22.3.27 for Windows 7+ LTS support');
   const winTarget = parsedPkg.build.win.target[0];
+  assert.equal(winTarget.target, 'portable', 'Windows build must produce a single runnable portable .exe');
   assert.deepEqual(winTarget.arch, ['x64', 'arm64'], 'Windows build targets must be 64-bit only (no ia32)');
   const linuxTarget = parsedPkg.build.linux.target[0];
   assert.deepEqual(linuxTarget.arch, ['x64', 'arm64', 'ia32'], 'Linux Beta targets must include x64, arm64, and 32-bit ia32');
@@ -711,8 +717,11 @@ test('Windows 7+ (64-bit only) & Linux Beta (amd64/arm64/x86 32-bit) matrix, des
   assert.ok(apkWf.content.includes('actions/cache@v4'), 'Android workflow must cache persistent signing keystore');
   assert.ok(apkWf.content.includes('MODULA_VERSION_CODE'), 'Android workflow must set monotonic versionCode');
   assert.ok(desktopWf.content.includes('windows-latest'), 'Desktop workflow must build Windows on windows-latest');
+  assert.ok(desktopWf.content.includes('--win portable'), 'Desktop workflow must compile single-file Windows portable .exe');
   assert.ok(desktopWf.content.includes('ubuntu-latest'), 'Desktop workflow must build Linux Beta on ubuntu-latest');
   assert.ok(worker.content.includes('/latest-apk'), 'Worker must expose /latest-apk for in-place APK upgrades');
+  assert.ok(worker.content.includes('/latest-exe'), 'Worker must expose /latest-exe for in-place Windows .exe upgrades');
+  assert.ok(worker.content.includes('application/vnd.microsoft.portable-executable'), 'Worker must serve .exe with PE MIME type');
   assert.ok(worker.content.includes('build-desktop.yml'), 'Worker must dispatch build-desktop.yml for Windows/Linux');
 
   // Actually execute scripts/generate-desktop.mjs for Linux 32-bit Beta and verify rejection of Windows 32-bit

@@ -951,7 +951,8 @@ export default {
       if (!Array.isArray(rel?.assets)) return null;
       return (
         rel.assets.find((a) => typeof a.name === 'string' && a.name.endsWith('.apk')) ||
-        rel.assets.find((a) => typeof a.name === 'string' && (a.name.endsWith('.zip') || a.name.endsWith('.tar.gz') || a.name.endsWith('.exe') || a.name.endsWith('.AppImage'))) ||
+        rel.assets.find((a) => typeof a.name === 'string' && a.name.endsWith('.exe')) ||
+        rel.assets.find((a) => typeof a.name === 'string' && (a.name.endsWith('.tar.gz') || a.name.endsWith('.AppImage') || a.name.endsWith('.zip'))) ||
         null
       );
     };
@@ -1058,11 +1059,13 @@ export default {
       const safeFilename = buildAsset.name.replace(/[^a-zA-Z0-9._-]/g, '') || 'modula.apk';
       const contentType = safeFilename.endsWith('.apk')
         ? 'application/vnd.android.package-archive'
-        : safeFilename.endsWith('.zip')
-          ? 'application/zip'
-          : safeFilename.endsWith('.tar.gz')
-            ? 'application/gzip'
-            : 'application/octet-stream';
+        : safeFilename.endsWith('.exe')
+          ? 'application/vnd.microsoft.portable-executable'
+          : safeFilename.endsWith('.zip')
+            ? 'application/zip'
+            : safeFilename.endsWith('.tar.gz')
+              ? 'application/gzip'
+              : 'application/octet-stream';
       return new Response(assetRes.body, {
         status: 200,
         headers: {
@@ -1106,6 +1109,50 @@ export default {
         status: 200,
         headers: {
           'Content-Type': 'application/vnd.android.package-archive',
+          'Content-Disposition': `attachment; filename="${safeFilename}"`,
+          'X-Modula-Apk-Name': safeFilename,
+          ...corsHeaders(request, env),
+        },
+      });
+    }
+
+    // Stream latest compiled Windows 7+ (64-bit) portable .exe for direct in-place Windows upgrades
+    if (request.method === 'GET' && url.pathname === '/latest-exe') {
+      const wantArch = (url.searchParams.get('arch') || 'amd64').trim().toLowerCase();
+      if (wantArch === 'x86') {
+        return jsonResponse({ error: '32-bit Windows is not supported. Use amd64 or arm64.' }, 400, request, env);
+      }
+      const relsRes = await ghFetch(env, '/releases?per_page=20');
+      if (!relsRes.ok) {
+        return jsonResponse({ error: 'No Windows .exe releases available yet.' }, 404, request, env);
+      }
+      const rels = await relsRes.json();
+      let latestExe = null;
+      for (const rel of Array.isArray(rels) ? rels : []) {
+        const assets = Array.isArray(rel.assets) ? rel.assets : [];
+        const matched =
+          assets.find((a) => typeof a.name === 'string' && a.name.endsWith('.exe') && a.name.includes(wantArch) && a.url) ||
+          assets.find((a) => typeof a.name === 'string' && a.name.endsWith('.exe') && a.url);
+        if (matched) {
+          latestExe = matched;
+          break;
+        }
+      }
+      if (!latestExe) {
+        return jsonResponse({ error: 'No compiled Windows .exe build found yet.' }, 404, request, env);
+      }
+      const assetRes = await ghFetch(env, latestExe.url, {
+        headers: { Accept: 'application/octet-stream' },
+        redirect: 'follow',
+      });
+      if (!assetRes.ok) {
+        return jsonResponse({ error: 'Failed to stream latest Windows .exe.' }, 502, request, env);
+      }
+      const safeFilename = latestExe.name.replace(/[^a-zA-Z0-9._-]/g, '') || 'modula-win-amd64.exe';
+      return new Response(assetRes.body, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/vnd.microsoft.portable-executable',
           'Content-Disposition': `attachment; filename="${safeFilename}"`,
           'X-Modula-Apk-Name': safeFilename,
           ...corsHeaders(request, env),

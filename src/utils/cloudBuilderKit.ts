@@ -1009,7 +1009,8 @@ export default {
       if (!Array.isArray(rel?.assets)) return null;
       return (
         rel.assets.find((a) => typeof a.name === 'string' && a.name.endsWith('.apk')) ||
-        rel.assets.find((a) => typeof a.name === 'string' && (a.name.endsWith('.zip') || a.name.endsWith('.tar.gz') || a.name.endsWith('.exe') || a.name.endsWith('.AppImage'))) ||
+        rel.assets.find((a) => typeof a.name === 'string' && a.name.endsWith('.exe')) ||
+        rel.assets.find((a) => typeof a.name === 'string' && (a.name.endsWith('.tar.gz') || a.name.endsWith('.AppImage') || a.name.endsWith('.zip'))) ||
         null
       );
     };
@@ -1116,11 +1117,13 @@ export default {
       const safeFilename = buildAsset.name.replace(/[^a-zA-Z0-9._-]/g, '') || 'modula.apk';
       const contentType = safeFilename.endsWith('.apk')
         ? 'application/vnd.android.package-archive'
-        : safeFilename.endsWith('.zip')
-          ? 'application/zip'
-          : safeFilename.endsWith('.tar.gz')
-            ? 'application/gzip'
-            : 'application/octet-stream';
+        : safeFilename.endsWith('.exe')
+          ? 'application/vnd.microsoft.portable-executable'
+          : safeFilename.endsWith('.zip')
+            ? 'application/zip'
+            : safeFilename.endsWith('.tar.gz')
+              ? 'application/gzip'
+              : 'application/octet-stream';
       return new Response(assetRes.body, {
         status: 200,
         headers: {
@@ -1164,6 +1167,50 @@ export default {
         status: 200,
         headers: {
           'Content-Type': 'application/vnd.android.package-archive',
+          'Content-Disposition': \`attachment; filename="\${safeFilename}"\`,
+          'X-Modula-Apk-Name': safeFilename,
+          ...corsHeaders(request, env),
+        },
+      });
+    }
+
+    // Stream latest compiled Windows 7+ (64-bit) portable .exe for direct in-place Windows upgrades
+    if (request.method === 'GET' && url.pathname === '/latest-exe') {
+      const wantArch = (url.searchParams.get('arch') || 'amd64').trim().toLowerCase();
+      if (wantArch === 'x86') {
+        return jsonResponse({ error: '32-bit Windows is not supported. Use amd64 or arm64.' }, 400, request, env);
+      }
+      const relsRes = await ghFetch(env, '/releases?per_page=20');
+      if (!relsRes.ok) {
+        return jsonResponse({ error: 'No Windows .exe releases available yet.' }, 404, request, env);
+      }
+      const rels = await relsRes.json();
+      let latestExe = null;
+      for (const rel of Array.isArray(rels) ? rels : []) {
+        const assets = Array.isArray(rel.assets) ? rel.assets : [];
+        const matched =
+          assets.find((a) => typeof a.name === 'string' && a.name.endsWith('.exe') && a.name.includes(wantArch) && a.url) ||
+          assets.find((a) => typeof a.name === 'string' && a.name.endsWith('.exe') && a.url);
+        if (matched) {
+          latestExe = matched;
+          break;
+        }
+      }
+      if (!latestExe) {
+        return jsonResponse({ error: 'No compiled Windows .exe build found yet.' }, 404, request, env);
+      }
+      const assetRes = await ghFetch(env, latestExe.url, {
+        headers: { Accept: 'application/octet-stream' },
+        redirect: 'follow',
+      });
+      if (!assetRes.ok) {
+        return jsonResponse({ error: 'Failed to stream latest Windows .exe.' }, 502, request, env);
+      }
+      const safeFilename = latestExe.name.replace(/[^a-zA-Z0-9._-]/g, '') || 'modula-win-amd64.exe';
+      return new Response(assetRes.body, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/vnd.microsoft.portable-executable',
           'Content-Disposition': \`attachment; filename="\${safeFilename}"\`,
           'X-Modula-Apk-Name': safeFilename,
           ...corsHeaders(request, env),
@@ -5902,12 +5949,13 @@ jobs:
         run: |
           npx --yes tsx scripts/generate-desktop.mjs
 
-      - name: Install Electron 22 (Win 7+ & Linux 32/64-bit LTS) & package build
+      - name: Install Electron 22 (Win 7+ Portable .exe & Linux 32/64-bit LTS) & package build
         shell: bash
         working-directory: desktop-build
         env:
           TARGET_PLATFORM: \${{ inputs.target_platform }}
           TARGET_ARCH: \${{ inputs.target_arch }}
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: |
           npm install --no-audit --no-fund
           ARCH_FLAG="--x64"
@@ -5921,9 +5969,11 @@ jobs:
               echo "ERROR: 32-bit Windows is not supported. Windows requires 64-bit (amd64 or arm64)." >&2
               exit 1
             fi
-            npx electron-builder --win zip "$ARCH_FLAG" --publish never
+            npx electron-builder --win portable "$ARCH_FLAG" --publish never
+            ls -lh dist/*.exe
           else
             npx electron-builder --linux tar.gz "$ARCH_FLAG" --publish never
+            ls -lh dist/*.tar.gz
           fi
 
       - name: Publish Desktop build to GitHub Release
@@ -5937,17 +5987,22 @@ jobs:
           SAFE_ID="$(echo "$BUILD_ID" | tr -cd 'a-z0-9')"
           OUT_NAME="$(cat desktop-build/.desktop-filename | tr -d '\\r\\n')"
           if [ "$TARGET_PLATFORM" = "windows" ]; then
-            ART_SRC="$(ls desktop-build/dist/*.zip | head -n 1)"
-            LABEL="Windows 7+ (\${TARGET_ARCH})"
+            ART_SRC="$(ls desktop-build/dist/*.exe | head -n 1)"
+            LABEL="Windows 7+ Portable .exe (\${TARGET_ARCH})"
           else
             ART_SRC="$(ls desktop-build/dist/*.tar.gz | head -n 1)"
             LABEL="Linux Beta (\${TARGET_ARCH})"
+          fi
+          if [ -z "$ART_SRC" ] || [ ! -f "$ART_SRC" ]; then
+            echo "ERROR: Compiled binary not found in desktop-build/dist/" >&2
+            ls -la desktop-build/dist/ || true
+            exit 1
           fi
           OUT_FILE="$RUNNER_TEMP/\${OUT_NAME}"
           cp "$ART_SRC" "$OUT_FILE"
           gh release create "build-\${SAFE_ID}" "$OUT_FILE" \\
             --title "Modula \${LABEL} (\${SAFE_ID})" \\
-            --notes "Automatically compiled Modula Desktop build for \${LABEL}. Supports in-place OTA updates." \\
+            --notes "Automatically compiled Modula Desktop build for \${LABEL}. Double-click the .exe on Windows 7+ (64-bit) to run immediately." \\
             --prerelease
 `;
 
