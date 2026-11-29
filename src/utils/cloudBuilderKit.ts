@@ -912,6 +912,18 @@ export default {
           body: JSON.stringify({ ref: branch }),
         });
         if (!dispatchRes.ok) {
+          if (dispatchRes.status === 404) {
+            const repo = (env.GITHUB_REPO || '').trim();
+            return jsonResponse(
+              {
+                error: \`GitHub workflow "deploy-pages.yml" not found in "\${repo}" (branch "\${branch}"). Point GITHUB_REPO to your main Modula repo (e.g. alphacode9834/-modula-browser) and ensure GITHUB_TOKEN has Actions + Contents (Read & Write) access.\`,
+              },
+              502,
+              request,
+              env,
+              true
+            );
+          }
           const errText = await dispatchRes.text();
           return jsonResponse({ error: \`GitHub Pages trigger failed (\${dispatchRes.status}): \${errText.slice(0, 180)}\` }, 502, request, env, true);
         }
@@ -983,6 +995,17 @@ export default {
       });
 
       if (!dispatchRes.ok) {
+        if (dispatchRes.status === 404) {
+          const repo = (env.GITHUB_REPO || '').trim();
+          return jsonResponse(
+            {
+              error: \`GitHub Actions workflow "\${workflowFile}" not found in "\${repo}" (branch "\${branch}"). Update GITHUB_REPO in Cloudflare Worker Settings to your main Modula repo (e.g. alphacode9834/-modula-browser) and make sure GITHUB_TOKEN has Actions + Contents (Read & Write) permission on that repo.\`,
+            },
+            502,
+            request,
+            env
+          );
+        }
         const errText = await dispatchRes.text();
         return jsonResponse(
           { error: \`GitHub Actions trigger failed (\${dispatchRes.status}): \${errText.slice(0, 220)}\` },
@@ -6073,6 +6096,9 @@ const WRANGLER_TOML = `name = "young-paper-e233modula-apk-builder"
 main = "cloudflare-worker/worker.js"
 compatibility_date = "2025-01-01"
 keep_vars = true
+
+[vars]
+GITHUB_REPO = "alphacode9834/-modula-browser"
 `;
 
 export function generateCloudBuilderKitFiles(): CloudBuilderKitFile[] {
